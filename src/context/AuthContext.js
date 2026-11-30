@@ -8,35 +8,70 @@ import {
   GoogleAuthProvider,
   signInWithPopup,
 } from 'firebase/auth';
-import {
-  doc,
-  setDoc,
-  getDoc,
-  updateDoc,
-  onSnapshot,
-  runTransaction,
-} from 'firebase/firestore';
+import { doc, setDoc, getDoc, updateDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 
 const AuthContext = createContext();
 export const useAuth = () => useContext(AuthContext);
 
 export const TIER_CONFIG = {
-  starter: { id: 'starter', name: 'Starter', capital: 2000, monthlyRate: 0.035 },
-  growth: { id: 'growth', name: 'Growth', capital: 5000, monthlyRate: 0.045 },
-  elite: { id: 'elite', name: 'Elite', capital: 10000, monthlyRate: 0.055 },
-  prime: { id: 'prime', name: 'Prime', capital: 50000, monthlyRate: 0.07 },
-  signature: { id: 'signature', name: 'Signature', capital: 100000, monthlyRate: 0.08 },
+  starter: { id: 'starter', name: 'Starter', capital: 2000, monthlyRate: 0.035, lockInDays: 30 },
+  growth: { id: 'growth', name: 'Growth', capital: 5000, monthlyRate: 0.045, lockInDays: 30 },
+  elite: { id: 'elite', name: 'Elite', capital: 10000, monthlyRate: 0.055, lockInDays: 30 },
+  prime: { id: 'prime', name: 'Prime', capital: 50000, monthlyRate: 0.07, lockInDays: 30 },
+  signature: { id: 'signature', name: 'Signature', capital: 100000, monthlyRate: 0.08, lockInDays: 30 },
 };
 
 const MAX_PENDING_ORDERS = 3;
 const MAX_PENDING_REDEEMS = 3;
+const MIN_WITHDRAWAL_AMOUNT = 100;
 
 let pendingSignupName = null;
 let pendingReferralCode = null;
 
 function generateReferralCode(uid) {
   return 'VYOM-' + uid.slice(0, 4).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
+}
+
+// Computes unlocked profit from cards whose lock-in period (default 30 days) has completed
+export function calculateUnlockedCardProfit(userData) {
+  if (!userData) return 0;
+  const now = Date.now();
+  const approvedOrders = Array.isArray(userData.pendingPurchases)
+    ? userData.pendingPurchases.filter((o) => o?.status === 'approved')
+    : [];
+
+  let maturedProfit = 0;
+
+  if (approvedOrders.length > 0) {
+    approvedOrders.forEach((ord) => {
+      const activatedAt = ord.reviewedAt || ord.requestedAt;
+      if (!activatedAt) return;
+      const elapsedDays = Math.max(0, (now - new Date(activatedAt).getTime()) / 86400000);
+      const lockDays = Number(ord.lockInDays) || 30;
+      if (elapsedDays >= lockDays) {
+        const rate = Number(ord.lockedRate) || 0.035;
+        const amount = Number(ord.amount) || 0;
+        maturedProfit += amount * rate * (elapsedDays / 30);
+      }
+    });
+  } else {
+    // Fallback for legacy activeCards array
+    const activeCards = Array.isArray(userData.activeCards) ? userData.activeCards : [];
+    const activatedMap = userData.cardActivatedAt || {};
+    activeCards.forEach((cardId) => {
+      const tier = TIER_CONFIG[cardId];
+      const actTime = activatedMap[cardId];
+      if (!tier || !actTime) return;
+      const elapsedDays = Math.max(0, (now - new Date(actTime).getTime()) / 86400000);
+      const lockDays = Number(tier.lockInDays) || 30;
+      if (elapsedDays >= lockDays) {
+        maturedProfit += tier.capital * tier.monthlyRate * (elapsedDays / 30);
+      }
+    });
+  }
+
+  return Number(maturedProfit.toFixed(2));
 }
 
 export const AuthProvider = ({ children }) => {
@@ -88,6 +123,7 @@ export const AuthProvider = ({ children }) => {
               secondaryCount: 0,
               referralEarnings: 0,
               pendingRedeems: [],
+              supportTickets: [],
               profileCompleted: false,
               phone: null,
               upiId: null,
@@ -108,7 +144,6 @@ export const AuthProvider = ({ children }) => {
             setUserData(newUser);
           }
 
-          // Real-time listener so Admin approvals appear immediately
           unsubDoc = onSnapshot(
             ref,
             (liveSnap) => {
@@ -175,20 +210,11 @@ export const AuthProvider = ({ children }) => {
   const updateProfile = async (fields) => {
     if (!user) return { error: 'Not logged in' };
     try {
-      // Whitelist only safe profile fields
       const safeFields = {};
-      if (typeof fields.fullName === 'string') {
-        safeFields.fullName = fields.fullName.trim().slice(0, 80);
-      }
-      if (typeof fields.phone === 'string') {
-        safeFields.phone = fields.phone.trim().slice(0, 20);
-      }
-      if (typeof fields.upiId === 'string') {
-        safeFields.upiId = fields.upiId.trim().slice(0, 80);
-      }
-      if (typeof fields.profileCompleted === 'boolean') {
-        safeFields.profileCompleted = fields.profileCompleted;
-      }
+      if (typeof fields.fullName === 'string') safeFields.fullName = fields.fullName.trim().slice(0, 80);
+      if (typeof fields.phone === 'string') safeFields.phone = fields.phone.trim().slice(0, 20);
+      if (typeof fields.upiId === 'string') safeFields.upiId = fields.upiId.trim().slice(0, 80);
+      if (typeof fields.profileCompleted === 'boolean') safeFields.profileCompleted = fields.profileCompleted;
 
       const ref = doc(db, 'users', user.uid);
       await updateDoc(ref, safeFields);
@@ -199,7 +225,6 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  // Supports both a single tier object and a bundled array of cart items
   const submitCardOrder = async (tierOrCartItems, bankUtr) => {
     if (!user) return { error: 'Not logged in' };
 
@@ -226,11 +251,13 @@ export const AuthProvider = ({ children }) => {
         const qty = Math.max(1, Math.min(20, parseInt(entry?.qty ?? 1, 10) || 1));
         const capital = Number(meta?.capital) || 2000;
         const monthlyRate = Number(meta?.monthlyRate) || 0.035;
+        const lockInDays = Number(meta?.lockInDays) || 30;
         return {
           cardId: meta?.id || 'starter',
           cardName: meta?.name || 'Starter',
           capital,
           monthlyRate,
+          lockInDays,
           qty,
           lineTotal: capital * qty,
         };
@@ -261,6 +288,7 @@ export const AuthProvider = ({ children }) => {
         items: normalizedItems,
         amount: totalAmount,
         lockedRate: Number(primaryItem.monthlyRate) || 0.035,
+        lockInDays: Number(primaryItem.lockInDays) || 30,
         bankUtr: cleanUtr,
         status: 'pending',
         requestedAt: now,
@@ -275,7 +303,6 @@ export const AuthProvider = ({ children }) => {
         date: now,
       };
 
-      // Atomic transaction: blocks global duplicate UTRs & enforces max 3 pending orders
       const result = await runTransaction(db, async (tx) => {
         const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) throw new Error('User document not found');
@@ -291,15 +318,15 @@ export const AuthProvider = ({ children }) => {
           : [];
         const activePendingCount = pendingList.filter((o) => o?.status === 'pending').length;
 
-        if (activePendingCount >= MAX_PENDING_ORDERS) {
+        if (activePendingCount >= MAX_PENDING_ORDERS || pendingList.length >= MAX_PENDING_ORDERS) {
           throw new Error(
             `Maximum ${MAX_PENDING_ORDERS} pending orders allowed at a time. Please wait for current orders to be verified.`
           );
         }
 
         const historyList = Array.isArray(freshData.history) ? freshData.history : [];
-        const nextPending = [newOrder, ...pendingList];
-        const nextHistory = [historyEntry, ...historyList];
+        const nextPending = [newOrder, ...pendingList].slice(0, MAX_PENDING_ORDERS);
+        const nextHistory = [historyEntry, ...historyList].slice(0, 100);
 
         tx.set(utrRef, {
           utr: cleanUtr,
@@ -329,87 +356,118 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const requestWithdrawal = async (amount, destinationUpi) => {
+  // 100% Full-Amount Payout Withdrawal (Min ₹100, Zero Deductions, 2–72 Hours Settlement Window)
+  const requestWithdrawal = async (amount, destinationUpi, method = 'upi') => {
     if (!user) return { error: 'Not logged in' };
 
     const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount < 500) {
-      return { error: 'Minimum withdrawal amount is ₹500.' };
+    if (!Number.isFinite(numericAmount) || numericAmount < MIN_WITHDRAWAL_AMOUNT) {
+      return { error: `Minimum withdrawal amount is ₹${MIN_WITHDRAWAL_AMOUNT}.` };
     }
 
     try {
       const ref = doc(db, 'users', user.uid);
       const now = new Date().toISOString();
       const reqId = 'WDR-' + Date.now().toString(36).toUpperCase();
+      const fullPayout = Number(numericAmount.toFixed(2));
 
       const result = await runTransaction(db, async (tx) => {
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('User document not found');
         const freshData = snap.data();
 
-        const cleanUpi = String(
+        const cleanDestination = String(
           destinationUpi || freshData?.upiId || userData?.upiId || ''
         ).trim();
-        if (!cleanUpi || !/^[a-zA-Z0-9._-]{2,50}@[a-zA-Z0-9.-]{2,30}$/.test(cleanUpi)) {
-          throw new Error('Please enter a valid UPI ID (e.g., name@upi).');
+
+        if (method === 'upi') {
+          if (
+            !cleanDestination ||
+            !/^[a-zA-Z0-9._-]{2,50}@[a-zA-Z0-9.-]{2,30}$/.test(cleanDestination)
+          ) {
+            throw new Error('Please enter a valid UPI ID (e.g., name@upi).');
+          }
+        } else if (!cleanDestination || cleanDestination.length < 10) {
+          throw new Error('Please enter a valid wallet address.');
         }
 
         const pendingRedeems = Array.isArray(freshData.pendingRedeems)
           ? freshData.pendingRedeems
           : [];
         const activeRedeemCount = pendingRedeems.filter((r) => r?.status === 'pending').length;
-        if (activeRedeemCount >= MAX_PENDING_REDEEMS) {
+        if (activeRedeemCount >= MAX_PENDING_REDEEMS || pendingRedeems.length >= MAX_PENDING_REDEEMS) {
           throw new Error(`Maximum ${MAX_PENDING_REDEEMS} pending withdrawal requests allowed.`);
         }
 
-        const lockedPendingGross = pendingRedeems
+        const lockedPending = pendingRedeems
           .filter((r) => r?.status === 'pending')
-          .reduce((sum, r) => sum + (Number(r?.grossAmount) || 0), 0);
+          .reduce((sum, r) => sum + (Number(r?.amount ?? r?.grossAmount) || 0), 0);
 
-        const available = Number(freshData?.availableFund ?? 0) - lockedPendingGross;
-        if (numericAmount > available) {
-          throw new Error('Requested amount exceeds available unlocked balance.');
+        const referralAndSettled = Number(freshData?.availableFund ?? 0);
+        const maturedCardProfit = calculateUnlockedCardProfit(freshData);
+        const totalRedeemedSoFar = Number(freshData?.redeemedGross ?? 0);
+
+        const totalWithdrawable = Math.max(
+          0,
+          referralAndSettled + maturedCardProfit - totalRedeemedSoFar - lockedPending
+        );
+
+        if (fullPayout > totalWithdrawable + 0.01) {
+          throw new Error(
+            `Requested amount exceeds your unlocked withdrawable balance (₹${totalWithdrawable.toFixed(2)}).`
+          );
         }
 
         const historyList = Array.isArray(freshData.history) ? freshData.history : [];
-        const currentRedeemedGross = Number(freshData.redeemedGross ?? 0);
 
         const newRedeem = {
           id: reqId,
-          grossAmount: numericAmount,
-          netPayout: numericAmount,
-          amount: numericAmount,
-          destinationUpi: cleanUpi,
+          method,
+          grossAmount: fullPayout,
+          netPayout: fullPayout,
+          amount: fullPayout,
+          destinationUpi: cleanDestination,
           status: 'pending',
+          processingWindow: '2 to 72 hours',
           requestedAt: now,
         };
 
         const historyEntry = {
-          type: 'UPI Withdrawal Requested',
-          detail: `Amount ₹${numericAmount.toLocaleString('en-IN')} requested to ${cleanUpi}.`,
-          amount: -numericAmount,
+          type: 'Withdrawal Requested',
+          detail: `Full Payout of ₹${fullPayout.toLocaleString('en-IN')} requested to ${cleanDestination}. Audit & bank transfer takes 2 to 72 hours.`,
+          amount: -fullPayout,
           refId: reqId,
           status: 'Pending',
           date: now,
         };
 
-        const nextRedeems = [newRedeem, ...pendingRedeems];
-        const nextHistory = [historyEntry, ...historyList];
-        const nextRedeemedGross = currentRedeemedGross + numericAmount;
+        const nextRedeems = [newRedeem, ...pendingRedeems].slice(0, MAX_PENDING_REDEEMS);
+        const nextHistory = [historyEntry, ...historyList].slice(0, 100);
+        const nextRedeemedGross = Number((totalRedeemedSoFar + fullPayout).toFixed(2));
 
-        tx.update(ref, {
-          upiId: cleanUpi,
+        const updatePayload = {
           pendingRedeems: nextRedeems,
           history: nextHistory,
           redeemedGross: nextRedeemedGross,
-        });
+        };
+        if (method === 'upi') {
+          updatePayload.upiId = cleanDestination;
+        }
 
-        return { cleanUpi, nextRedeems, nextHistory, nextRedeemedGross, newRedeem };
+        tx.update(ref, updatePayload);
+
+        return {
+          cleanDestination,
+          nextRedeems,
+          nextHistory,
+          nextRedeemedGross,
+          newRedeem,
+        };
       });
 
       setUserData((prev) => ({
         ...(prev || {}),
-        upiId: result.cleanUpi,
+        ...(method === 'upi' ? { upiId: result.cleanDestination } : {}),
         pendingRedeems: result.nextRedeems,
         history: result.nextHistory,
         redeemedGross: result.nextRedeemedGross,
@@ -418,6 +476,52 @@ export const AuthProvider = ({ children }) => {
       return { success: true, request: result.newRedeem };
     } catch (err) {
       return { error: err.message || 'Could not submit withdrawal request.' };
+    }
+  };
+
+  // Submit a Help & Support / Complaint ticket
+  const submitSupportTicket = async ({ category, subject, message }) => {
+    if (!user) return { error: 'Not logged in' };
+    const cleanSubject = String(subject || '').trim().slice(0, 100);
+    const cleanMessage = String(message || '').trim().slice(0, 600);
+    const cleanCategory = String(category || 'General').trim().slice(0, 40);
+
+    if (cleanMessage.length < 10) {
+      return { error: 'Please describe your issue in at least 10 characters.' };
+    }
+
+    try {
+      const ref = doc(db, 'users', user.uid);
+      const now = new Date().toISOString();
+      const ticketId = 'TKT-' + Date.now().toString(36).toUpperCase();
+
+      const newTicket = {
+        ticketId,
+        category: cleanCategory,
+        subject: cleanSubject || `${cleanCategory} Query`,
+        message: cleanMessage,
+        status: 'open',
+        adminReply: '',
+        createdAt: now,
+      };
+
+      const existingTickets = Array.isArray(userData?.supportTickets)
+        ? userData.supportTickets
+        : [];
+      const nextTickets = [newTicket, ...existingTickets].slice(0, 10);
+
+      await updateDoc(ref, {
+        supportTickets: nextTickets,
+      });
+
+      setUserData((prev) => ({
+        ...(prev || {}),
+        supportTickets: nextTickets,
+      }));
+
+      return { success: true, ticket: newTicket };
+    } catch (err) {
+      return { error: err.message || 'Could not submit support ticket.' };
     }
   };
 
@@ -436,6 +540,9 @@ export const AuthProvider = ({ children }) => {
         updateProfile,
         submitCardOrder,
         requestWithdrawal,
+        submitSupportTicket,
+        calculateUnlockedCardProfit,
+        MIN_WITHDRAWAL_AMOUNT,
         TIER_CONFIG,
       }}
     >

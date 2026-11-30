@@ -15,7 +15,10 @@ import {
   CheckCircle2,
   Send,
   AlertCircle,
+  LifeBuoy,
 } from 'lucide-react';
+import RedeemAndSupport from './RedeemAndSupport';
+import { calculateUnlockedCardProfit } from '../context/AuthContext';
 
 // ==========================================
 // PAYMENT DETAILS & STORAGE KEYS
@@ -28,7 +31,7 @@ const NOTIF_READ_STORAGE_KEY = 'vyom_notif_last_seen_v1';
 const DAILY_INSIGHTS = [
   {
     title: 'Daily Vault Tip • Compounding Consistency',
-    desc: 'Active Capital Cards generate steady daily yield tracking. Keep your linked UPI updated in Profile for smooth 2–48h payouts.',
+    desc: 'Active Capital Cards generate steady daily yield tracking. Keep your linked UPI updated in Profile for smooth 2–72h payouts.',
   },
   {
     title: 'VYOM Network Update • Instant UTR Audit',
@@ -113,10 +116,9 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     userData,
     userProfile,
     logout,
+    updateProfile,
     submitCardOrder,
-    requestWithdrawal,
     TIER_CONFIG,
-    PROFIT_SPLIT = 0.5,
   } = auth;
 
   const activeProfile = userProfile || userData || null;
@@ -124,6 +126,9 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
   const [activeTab, setActiveTab] = useState('dashboard');
   const [selectedCardId, setSelectedCardId] = useState('starter');
   const [ledgerFilter, setLedgerFilter] = useState('all');
+
+  // Full-Screen Inline Redeem & Support View State
+  const [showRedeemView, setShowRedeemView] = useState(false);
 
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -138,7 +143,13 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     }
   });
 
-  // Card Checkout Cart & UTR Recovery State (QR hidden; UPI Intent + Copy fallback)
+  // Profile Edit State
+  const [profileNameInput, setProfileNameInput] = useState('');
+  const [profilePhoneInput, setProfilePhoneInput] = useState('');
+  const [profileUpiInput, setProfileUpiInput] = useState('');
+  const [profileSaving, setProfileSaving] = useState(false);
+
+  // Card Checkout Cart & UTR Recovery State
   const [isCardModalOpen, setIsCardModalOpen] = useState(false);
   const [cartQuantities, setCartQuantities] = useState({
     starter: 0,
@@ -151,13 +162,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
   const [cardOrderLoading, setCardOrderLoading] = useState(false);
   const [cardOrderError, setCardOrderError] = useState('');
   const [pendingInspectItem, setPendingInspectItem] = useState(null);
-
-  // UPI Withdrawal Modal State
-  const [isWithdrawOpen, setIsWithdrawOpen] = useState(false);
-  const [withdrawAmount, setWithdrawAmount] = useState('');
-  const [withdrawUpi, setWithdrawUpi] = useState('');
-  const [withdrawLoading, setWithdrawLoading] = useState(false);
-  const [withdrawError, setWithdrawError] = useState('');
 
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -182,10 +186,12 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
   }, []);
 
   useEffect(() => {
-    if (activeProfile?.upiId && !withdrawUpi) {
-      setWithdrawUpi(activeProfile.upiId);
+    if (activeProfile) {
+      setProfileNameInput(activeProfile.fullName || '');
+      setProfilePhoneInput(activeProfile.phone || '');
+      setProfileUpiInput(activeProfile.upiId || '');
     }
-  }, [activeProfile?.upiId, withdrawUpi]);
+  }, [activeProfile]);
 
   // Restore saved cart / UTR if user returned after opening UPI app or app restart
   useEffect(() => {
@@ -272,7 +278,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     ? `@${tgUser.username}`
     : user?.email || userIdentityLine;
 
-
   const ownedCardIds = useMemo(() => {
     return Array.isArray(activeProfile?.activeCards) ? activeProfile.activeCards : [];
   }, [activeProfile?.activeCards]);
@@ -286,7 +291,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
   const totalOwnedCards = ownedCardIds.length;
 
-  // Build individual card entries (both Approval Pending and Active) for portfolio & cards tab
   const portfolioCards = useMemo(() => {
     const pendingList = Array.isArray(activeProfile?.pendingPurchases)
       ? activeProfile.pendingPurchases
@@ -297,7 +301,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
     const cards = [];
 
-    // 1. Pending orders appear immediately with "Approval Pending" badge
     pendingList
       .filter((ord) => ord?.status === 'pending')
       .forEach((ord) => {
@@ -338,7 +341,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         });
       });
 
-    // 2. Active card instances (if available) or fallback to activeCards array
     if (instances.length > 0) {
       instances.forEach((inst, i) => {
         const tierMeta = tiers.find((t) => t.id === inst.cardId) || tiers[0];
@@ -420,13 +422,37 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     return current;
   }, [activeProfile?.activeTier, tiers, baseCapital]);
 
-  // Strictly 0 when user has no active card
   const effectiveBase = baseCapital;
-  const totalProfit = Number(
-    activeProfile?.totalProfit ?? activeProfile?.yieldEarned ?? activeProfile?.availableFund ?? 0
+
+  // Includes both referral/availableFund AND matured 30-day card profits
+  const maturedCardProfit = useMemo(
+    () => calculateUnlockedCardProfit(activeProfile),
+    [activeProfile]
   );
-  const withdrawableBalance = Number(
-    activeProfile?.withdrawableBalance ?? activeProfile?.availableFund ?? totalProfit
+
+  const totalProfit = Number(
+    activeProfile?.totalProfit ??
+      activeProfile?.yieldEarned ??
+      Number(activeProfile?.availableFund ?? 0) + maturedCardProfit
+  );
+
+  const pendingRedeemsList = Array.isArray(activeProfile?.pendingRedeems)
+    ? activeProfile.pendingRedeems.filter((r) => r?.status === 'pending')
+    : [];
+  const lockedPendingAmount = pendingRedeemsList.reduce(
+    (sum, r) => sum + (Number(r?.amount ?? r?.grossAmount) || 0),
+    0
+  );
+  const withdrawableBalance = Math.max(
+    0,
+    Number(
+      (
+        Number(activeProfile?.availableFund ?? 0) +
+        maturedCardProfit -
+        Number(activeProfile?.redeemedGross ?? 0) -
+        lockedPendingAmount
+      ).toFixed(2)
+    )
   );
 
   const liveMetrics = useMemo(() => {
@@ -468,7 +494,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
   const notifications = useMemo(() => {
     const items = [];
 
-    // 1. Pending Card Orders (Explains clearly why each card is pending)
     const pendingList = Array.isArray(activeProfile?.pendingPurchases)
       ? activeProfile.pendingPurchases.filter((p) => p?.status === 'pending')
       : [];
@@ -489,7 +514,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       });
     });
 
-    // 2. Recent Account Activities (Card activations, withdrawals, etc.)
     const rawHistory = Array.isArray(activeProfile?.history) ? activeProfile.history : [];
     rawHistory.slice(0, 6).forEach((h, idx) => {
       const titleText = h.type || 'Account Activity';
@@ -514,7 +538,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       });
     });
 
-    // 3. Daily Platform Note (Rotates automatically by day of year)
     const dayIndex = Math.floor(Date.now() / 86400000) % DAILY_INSIGHTS.length;
     const dailyNote = DAILY_INSIGHTS[dayIndex];
     items.push({
@@ -526,7 +549,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       time: 'Today',
     });
 
-    // 4. Welcome / Signup Congratulation Message
     items.push({
       id: 'welcome-congrats',
       category: 'Welcome',
@@ -642,7 +664,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(shareText)}`;
     try {
       if (window.Telegram?.WebApp?.openTelegramLink) {
-        window.Telegram.WebApp.openTelegramLink(tgShareUrl);
+        window.Telegram?.WebApp?.openTelegramLink(tgShareUrl);
       } else {
         window.open(tgShareUrl, '_blank', 'noopener,noreferrer');
       }
@@ -750,59 +772,51 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     }
   };
 
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    if (profileSaving || typeof updateProfile !== 'function') return;
+    setProfileSaving(true);
+    try {
+      const res = await updateProfile({
+        fullName: profileNameInput,
+        phone: profilePhoneInput,
+        upiId: profileUpiInput,
+        profileCompleted: Boolean(profileNameInput.trim() && profileUpiInput.trim()),
+      });
+      if (res?.error) {
+        showToast(res.error);
+      } else {
+        triggerHaptic('medium');
+        showToast('Profile details saved');
+      }
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
   const handleOpenWithdraw = () => {
     triggerHaptic('medium');
     if (typeof onOpenWithdraw === 'function') {
       onOpenWithdraw();
       return;
     }
-    setWithdrawError('');
-    setWithdrawAmount(withdrawableBalance > 0 ? String(withdrawableBalance) : '');
-    if (activeProfile?.upiId) setWithdrawUpi(activeProfile.upiId);
-    setIsWithdrawOpen(true);
-  };
-
-  const handleSubmitWithdraw = async (e) => {
-    e.preventDefault();
-    if (withdrawLoading) return;
-    setWithdrawError('');
-
-    const amt = Number(withdrawAmount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setWithdrawError('Enter a valid amount greater than ₹0.');
-      return;
-    }
-    if (amt > withdrawableBalance) {
-      setWithdrawError('Amount cannot exceed your available balance.');
-      return;
-    }
-    if (!withdrawUpi.trim() || !withdrawUpi.includes('@')) {
-      setWithdrawError('Please enter a valid UPI ID (e.g., name@upi).');
-      return;
-    }
-    if (typeof requestWithdrawal !== 'function') {
-      setWithdrawError('Withdrawal service is not connected.');
-      return;
-    }
-
-    setWithdrawLoading(true);
-    try {
-      const res = await requestWithdrawal(amt, withdrawUpi.trim());
-      if (res?.error) {
-        setWithdrawError(res.error);
-      } else {
-        triggerHaptic('medium');
-        setIsWithdrawOpen(false);
-        showToast('UPI withdrawal request submitted (2–48h payout)');
-      }
-    } catch (err) {
-      setWithdrawError(err?.message || 'Could not submit withdrawal request.');
-    } finally {
-      setWithdrawLoading(false);
-    }
+    setShowRedeemView(true);
   };
 
   const inspectedCard = tiers.find((t) => t.id === selectedCardId) || tiers[0];
+
+  // ==========================================
+  // FULL-SCREEN INLINE REDEEM & SUPPORT VIEW
+  // ==========================================
+  if (showRedeemView) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#090D0C] text-white overflow-y-auto flex flex-col">
+        <div className="w-full max-w-md mx-auto flex-1 px-4 py-4 pb-12">
+          <RedeemAndSupport onBack={() => setShowRedeemView(false)} />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="h-[100dvh] w-full bg-[#090D0C] text-white font-sans antialiased selection:bg-[#D4AF37] selection:text-black flex flex-col justify-between overflow-hidden relative select-none">
@@ -903,7 +917,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       <main className="flex-1 w-full max-w-md mx-auto px-4 flex flex-col justify-center overflow-hidden relative z-10">
         {activeTab === 'dashboard' && (
           <div className="flex flex-col justify-between h-full max-h-[530px] py-1 space-y-3 overflow-y-auto">
-            {/* SILVER-PLATINUM METALLIC CARD: Growth + Actual Capital + Total Profit */}
             <section className="rounded-3xl border border-white/75 bg-gradient-to-br from-[#F8FAFC] via-[#E2E8F0] to-[#CBD5E1] p-5 shadow-[0_22px_50px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.95)] flex flex-col justify-between relative overflow-hidden shrink-0">
               <div className="absolute -top-12 -right-12 w-36 h-36 rounded-full bg-white/50 blur-2xl pointer-events-none" />
 
@@ -949,7 +962,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </div>
             </section>
 
-            {/* YOUR PURCHASED CARDS ON HOME (Pending & Active) */}
             {portfolioCards.length > 0 && (
               <section className="rounded-2xl border border-white/[0.08] bg-[#101714] p-3 space-y-2 shrink-0">
                 <div className="flex items-center justify-between">
@@ -1007,7 +1019,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </section>
             )}
 
-            {/* PRIMARY ACTION BUTTON */}
             <button
               type="button"
               onClick={() => handleOpenCardOrder(activeTier)}
@@ -1025,7 +1036,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               <div>
                 <h2 className="text-sm font-extrabold text-white">Capital Cards Portfolio</h2>
                 <p className="text-[10px] text-[#9AA69D]">
-                  Tap any pending card to check 2–48h bank verification status
+                  30-day lock-in per card • 100% full payout after maturity
                 </p>
               </div>
               <span className="rounded-full border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-2.5 py-0.5 text-[9px] font-bold text-[#F1D77A] font-mono">
@@ -1163,7 +1174,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                 <div>
                   <h2 className="text-sm font-extrabold text-white">Referral Network</h2>
                   <p className="text-[10px] text-[#9AA69D]">
-                    Invite friends • Earn Level 1 &amp; Level 2 rewards
+                    Earn ₹200 Level 1 &amp; ₹100 Level 2 rewards
                   </p>
                 </div>
                 <span className="text-xs font-mono font-extrabold text-[#F1D77A]">
@@ -1301,7 +1312,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            {/* Multi-Card Selector Cart */}
             <div className="space-y-1.5">
               <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
                 Select Cards for Your Cart
@@ -1355,7 +1365,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </div>
             </div>
 
-            {/* Direct UPI Intent Button (QR hidden; opens UPI payment app list with total amount) */}
             <div className="rounded-xl bg-[#090E0C] border border-emerald-400/25 p-3 space-y-2">
               <button
                 type="button"
@@ -1418,9 +1427,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* PENDING CARD VERIFICATION INFO POPUP (2–48 Hours Bank Audit)        */}
-      {/* ===================================================================== */}
+      {/* PENDING CARD VERIFICATION INFO POPUP */}
       {pendingInspectItem && (
         <div
           onClick={() => setPendingInspectItem(null)}
@@ -1472,99 +1479,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* 5. UPI WITHDRAWAL MODAL                                               */}
-      {/* ===================================================================== */}
-      {isWithdrawOpen && (
-        <div
-          onClick={() => setIsWithdrawOpen(false)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-[#D4AF37]/35 bg-[#101714] p-5 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
-              <div>
-                <span className="text-[9px] font-extrabold uppercase tracking-wider text-emerald-300">
-                  UPI Payout • 2–48 Hours
-                </span>
-                <h3 className="text-sm font-extrabold text-white mt-0.5">
-                  Request UPI Withdrawal
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsWithdrawOpen(false)}
-                className="w-7 h-7 rounded-full bg-white/[0.07] flex items-center justify-center text-zinc-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSubmitWithdraw} className="space-y-3">
-              <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3 text-[11px] text-zinc-300 space-y-1">
-                <p>
-                  Available Balance:{' '}
-                  <strong className="text-emerald-300">
-                    {formatINR(withdrawableBalance, 2)}
-                  </strong>
-                </p>
-                
-              </div>
-
-              <div>
-                <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block mb-1">
-                  Amount to Withdraw (₹)
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  min="1"
-                  value={withdrawAmount}
-                  onChange={(e) => setWithdrawAmount(e.target.value)}
-                  placeholder="Enter amount"
-                  required
-                  className="w-full bg-[#090E0C] border border-white/15 focus:border-[#D4AF37] rounded-xl px-3 py-2.5 text-xs text-white font-mono placeholder-zinc-500 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 block mb-1">
-                  Your UPI ID
-                </label>
-                <input
-                  type="text"
-                  value={withdrawUpi}
-                  onChange={(e) => setWithdrawUpi(e.target.value)}
-                  placeholder="yourname@upi"
-                  required
-                  className="w-full bg-[#090E0C] border border-white/15 focus:border-[#D4AF37] rounded-xl px-3 py-2.5 text-xs text-white font-mono placeholder-zinc-500 focus:outline-none"
-                />
-              </div>
-
-              {withdrawError && (
-                <p className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl p-2 flex items-center gap-1.5">
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  <span>{withdrawError}</span>
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={withdrawLoading}
-                className="w-full bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold py-2.5 rounded-xl text-xs active:scale-[0.98] transition disabled:opacity-60"
-              >
-                {withdrawLoading ? 'Submitting...' : 'Submit Withdrawal Request'}
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ===================================================================== */}
-      {/* 6. HISTORY MODAL (Accessible from Top Header Clock Icon)              */}
-      {/* ===================================================================== */}
+      {/* HISTORY MODAL */}
       {isLedgerOpen && (
         <div
           onClick={() => setIsLedgerOpen(false)}
@@ -1637,9 +1552,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* 7. NOTIFICATIONS MODAL (Activity Feed + Pending Reason + Daily Note)  */}
-      {/* ===================================================================== */}
+      {/* NOTIFICATIONS MODAL */}
       {isNotifOpen && (
         <div
           onClick={() => setIsNotifOpen(false)}
@@ -1704,9 +1617,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* 8. PROFILE & ACCOUNT MODAL                                            */}
-      {/* ===================================================================== */}
+      {/* PROFILE & ACCOUNT MODAL (With Full-Screen Redeem & Profile Editor) */}
       {isProfileOpen && (
         <div
           onClick={() => setIsProfileOpen(false)}
@@ -1714,12 +1625,15 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-[#D4AF37]/30 bg-[#101714] p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-sm rounded-2xl border border-[#D4AF37]/30 bg-[#101714] p-5 space-y-3.5 shadow-2xl max-h-[90dvh] overflow-y-auto"
           >
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <div className="flex items-center gap-2">
                 <UserCheck className="w-4 h-4 text-[#F0A818]" />
-                <h3 className="text-sm font-extrabold text-white">Your Profile</h3>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">Your Profile</h3>
+                  <p className="text-[10px] font-mono text-[#9AA69D]">{handleTag}</p>
+                </div>
               </div>
               <button
                 type="button"
@@ -1730,55 +1644,97 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5">
-              <p className="text-sm font-extrabold text-white">{displayName}</p>
-              <p className="text-[11px] font-mono text-[#E5C158]">{handleTag}</p>
-              <p className="text-[11px] text-emerald-300 pt-1">
-                Active Cards:{' '}
-                <strong>
-                  {totalOwnedCards} {totalOwnedCards === 1 ? 'Card' : 'Cards'}
-                </strong>{' '}
-                ({formatINR(baseCapital, 0)})
+            {/* Unlocked Balance Summary + Primary Redeem & Support CTA */}
+            <div className="rounded-xl border border-emerald-400/30 bg-gradient-to-br from-[#12241B] to-[#0D1411] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                  Unlocked Withdrawable Balance
+                </span>
+                <span className="text-[10px] font-mono text-[#9AA69D]">
+                  Min ₹100 • 100% Payout
+                </span>
+              </div>
+              <p className="text-xl font-black font-mono text-white">
+                {formatINR(withdrawableBalance, 2)}
               </p>
-              <p className="text-[11px] text-zinc-400">
-                Linked UPI:{' '}
-                <strong className="text-white">
-                  {activeProfile?.upiId || 'Not configured yet'}
-                </strong>
-              </p>
-            </div>
 
-            <div className="space-y-2">
               <button
                 type="button"
                 onClick={() => {
                   setIsProfileOpen(false);
                   handleOpenWithdraw();
                 }}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition"
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition shadow-md"
               >
                 <ArrowUpRight className="w-4 h-4" />
-                <span>Withdraw via UPI</span>
+                <span>Redeem &amp; Support</span>
+                <LifeBuoy className="w-3.5 h-3.5 ml-0.5" />
               </button>
-
-              {typeof logout === 'function' && (
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="w-full py-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 text-rose-300 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>Sign Out</span>
-                </button>
-              )}
             </div>
+
+            {/* Editable Profile Details Form */}
+            <form onSubmit={handleSaveProfile} className="space-y-2">
+              <div>
+                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
+                  Full Name
+                </label>
+                <input
+                  type="text"
+                  value={profileNameInput}
+                  onChange={(e) => setProfileNameInput(e.target.value)}
+                  placeholder="Your full name"
+                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
+                  Phone Number
+                </label>
+                <input
+                  type="tel"
+                  value={profilePhoneInput}
+                  onChange={(e) => setProfilePhoneInput(e.target.value)}
+                  placeholder="10-digit mobile number"
+                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
+                  Default Payout UPI ID
+                </label>
+                <input
+                  type="text"
+                  value={profileUpiInput}
+                  onChange={(e) => setProfileUpiInput(e.target.value)}
+                  placeholder="e.g. yourname@upi"
+                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={profileSaving}
+                className="w-full py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-xs font-extrabold text-white transition"
+              >
+                {profileSaving ? 'Saving...' : 'Save Profile Details'}
+              </button>
+            </form>
+
+            {typeof logout === 'function' && (
+              <button
+                type="button"
+                onClick={logout}
+                className="w-full py-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 text-rose-300 font-bold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sign Out</span>
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* 9. RULES & POLICIES MODAL                                             */}
-      {/* ===================================================================== */}
+      {/* RULES & POLICIES MODAL */}
       {isRulesOpen && (
         <div
           onClick={() => setIsRulesOpen(false)}
@@ -1794,7 +1750,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                   <ShieldCheck className="w-3 h-3" /> VYOM Rules
                 </span>
                 <h3 className="mt-1 text-sm font-extrabold text-white">
-                  Profit Split &amp; Account Rules
+                  Capital &amp; Account Rules
                 </h3>
               </div>
               <button
@@ -1806,16 +1762,25 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            
             <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5">
               <h4 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wider">
-                2. Capital Cards (No Limit)
+                1. Capital Cards (No Limit)
               </h4>
               <p className="text-[11px] text-zinc-300">
                 Choose from 5 Capital Cards: <strong>Starter (₹2,000)</strong>,{' '}
                 <strong>Growth (₹5,000)</strong>, <strong>Elite (₹10,000)</strong>,{' '}
                 <strong>Prime (₹50,000)</strong>, and <strong>Signature (₹1,00,000)</strong>. You
                 can buy as many cards as you want on your account.
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5">
+              <h4 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wider">
+                2. 30-Day Lock-in Period &amp; 100% Full Payout
+              </h4>
+              <p className="text-[11px] text-zinc-300">
+                Every Capital Card has a <strong>30-day lock-in period</strong>. Your profit unlocks
+                for withdrawal after 30 days with <strong>100% full payout</strong> (zero deductions).
               </p>
             </div>
 
@@ -1849,8 +1814,8 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                       want.
                     </p>
                     <p>
-                      • All card purchases require valid UTR verification. Approved UPI
-                      withdrawals process within 2 to 48 hours.
+                      • Minimum withdrawal is <strong>₹100</strong>. Approved payouts process within{' '}
+                      <strong>2 to 72 hours</strong>.
                     </p>
                   </>
                 )}
