@@ -25,6 +25,7 @@ export const TIER_CONFIG = {
 const MAX_PENDING_ORDERS = 3;
 const MAX_PENDING_REDEEMS = 3;
 const MIN_WITHDRAWAL_AMOUNT = 100;
+const SECONDS_IN_MONTH = 30 * 24 * 60 * 60; // 2,592,000
 
 let pendingSignupName = null;
 let pendingReferralCode = null;
@@ -33,45 +34,49 @@ function generateReferralCode(uid) {
   return 'VYOM-' + uid.slice(0, 4).toUpperCase() + Math.floor(1000 + Math.random() * 9000);
 }
 
-// Computes unlocked profit from cards whose lock-in period (default 30 days) has completed
-export function calculateUnlockedCardProfit(userData) {
+// Live per-second profit calculator for approved/active cards
+export function calculateLiveCardGrowth(userData, nowMs = Date.now()) {
   if (!userData) return 0;
-  const now = Date.now();
+
   const approvedOrders = Array.isArray(userData.pendingPurchases)
     ? userData.pendingPurchases.filter((o) => o?.status === 'approved')
     : [];
 
-  let maturedProfit = 0;
+  let total = 0;
 
   if (approvedOrders.length > 0) {
-    approvedOrders.forEach((ord) => {
-      const activatedAt = ord.reviewedAt || ord.requestedAt;
-      if (!activatedAt) return;
-      const elapsedDays = Math.max(0, (now - new Date(activatedAt).getTime()) / 86400000);
-      const lockDays = Number(ord.lockInDays) || 30;
-      if (elapsedDays >= lockDays) {
-        const rate = Number(ord.lockedRate) || 0.035;
-        const amount = Number(ord.amount) || 0;
-        maturedProfit += amount * rate * (elapsedDays / 30);
-      }
-    });
+    for (const ord of approvedOrders) {
+      const startTime = ord.reviewedAt || ord.requestedAt;
+      if (!startTime) continue;
+
+      const elapsedSeconds = Math.max(0, (nowMs - new Date(startTime).getTime()) / 1000);
+      const monthlyProfit = (Number(ord.amount) || 0) * (Number(ord.lockedRate) || 0.035);
+      const perSecondProfit = monthlyProfit / SECONDS_IN_MONTH;
+
+      total += perSecondProfit * elapsedSeconds;
+    }
   } else {
-    // Fallback for legacy activeCards array
     const activeCards = Array.isArray(userData.activeCards) ? userData.activeCards : [];
     const activatedMap = userData.cardActivatedAt || {};
-    activeCards.forEach((cardId) => {
+
+    for (const cardId of activeCards) {
       const tier = TIER_CONFIG[cardId];
-      const actTime = activatedMap[cardId];
-      if (!tier || !actTime) return;
-      const elapsedDays = Math.max(0, (now - new Date(actTime).getTime()) / 86400000);
-      const lockDays = Number(tier.lockInDays) || 30;
-      if (elapsedDays >= lockDays) {
-        maturedProfit += tier.capital * tier.monthlyRate * (elapsedDays / 30);
-      }
-    });
+      const startTime = activatedMap[cardId];
+      if (!tier || !startTime) continue;
+
+      const elapsedSeconds = Math.max(0, (nowMs - new Date(startTime).getTime()) / 1000);
+      const monthlyProfit = tier.capital * tier.monthlyRate;
+      const perSecondProfit = monthlyProfit / SECONDS_IN_MONTH;
+
+      total += perSecondProfit * elapsedSeconds;
+    }
   }
 
-  return Number(maturedProfit.toFixed(2));
+  return total;
+}
+
+export function calculateUnlockedCardProfit(userData) {
+  return Number(calculateLiveCardGrowth(userData, Date.now()).toFixed(4));
 }
 
 export const AuthProvider = ({ children }) => {
@@ -211,10 +216,18 @@ export const AuthProvider = ({ children }) => {
     if (!user) return { error: 'Not logged in' };
     try {
       const safeFields = {};
-      if (typeof fields.fullName === 'string') safeFields.fullName = fields.fullName.trim().slice(0, 80);
-      if (typeof fields.phone === 'string') safeFields.phone = fields.phone.trim().slice(0, 20);
-      if (typeof fields.upiId === 'string') safeFields.upiId = fields.upiId.trim().slice(0, 80);
-      if (typeof fields.profileCompleted === 'boolean') safeFields.profileCompleted = fields.profileCompleted;
+      if (typeof fields.fullName === 'string') {
+        safeFields.fullName = fields.fullName.trim().slice(0, 80);
+      }
+      if (typeof fields.phone === 'string') {
+        safeFields.phone = fields.phone.trim().slice(0, 20);
+      }
+      if (typeof fields.upiId === 'string') {
+        safeFields.upiId = fields.upiId.trim().slice(0, 80);
+      }
+      if (typeof fields.profileCompleted === 'boolean') {
+        safeFields.profileCompleted = fields.profileCompleted;
+      }
 
       const ref = doc(db, 'users', user.uid);
       await updateDoc(ref, safeFields);
@@ -318,15 +331,15 @@ export const AuthProvider = ({ children }) => {
           : [];
         const activePendingCount = pendingList.filter((o) => o?.status === 'pending').length;
 
-        if (activePendingCount >= MAX_PENDING_ORDERS || pendingList.length >= MAX_PENDING_ORDERS) {
+        if (activePendingCount >= MAX_PENDING_ORDERS) {
           throw new Error(
             `Maximum ${MAX_PENDING_ORDERS} pending orders allowed at a time. Please wait for current orders to be verified.`
           );
         }
 
         const historyList = Array.isArray(freshData.history) ? freshData.history : [];
-        const nextPending = [newOrder, ...pendingList].slice(0, MAX_PENDING_ORDERS);
-        const nextHistory = [historyEntry, ...historyList].slice(0, 100);
+        const nextPending = [newOrder, ...pendingList];
+        const nextHistory = [historyEntry, ...historyList];
 
         tx.set(utrRef, {
           utr: cleanUtr,
@@ -395,7 +408,7 @@ export const AuthProvider = ({ children }) => {
           ? freshData.pendingRedeems
           : [];
         const activeRedeemCount = pendingRedeems.filter((r) => r?.status === 'pending').length;
-        if (activeRedeemCount >= MAX_PENDING_REDEEMS || pendingRedeems.length >= MAX_PENDING_REDEEMS) {
+        if (activeRedeemCount >= MAX_PENDING_REDEEMS) {
           throw new Error(`Maximum ${MAX_PENDING_REDEEMS} pending withdrawal requests allowed.`);
         }
 
@@ -441,8 +454,8 @@ export const AuthProvider = ({ children }) => {
           date: now,
         };
 
-        const nextRedeems = [newRedeem, ...pendingRedeems].slice(0, MAX_PENDING_REDEEMS);
-        const nextHistory = [historyEntry, ...historyList].slice(0, 100);
+        const nextRedeems = [newRedeem, ...pendingRedeems];
+        const nextHistory = [historyEntry, ...historyList];
         const nextRedeemedGross = Number((totalRedeemedSoFar + fullPayout).toFixed(2));
 
         const updatePayload = {
@@ -541,6 +554,7 @@ export const AuthProvider = ({ children }) => {
         submitCardOrder,
         requestWithdrawal,
         submitSupportTicket,
+        calculateLiveCardGrowth,
         calculateUnlockedCardProfit,
         MIN_WITHDRAWAL_AMOUNT,
         TIER_CONFIG,
