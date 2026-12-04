@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Bell,
   Copy,
@@ -12,36 +12,27 @@ import {
   ShieldCheck,
   LogOut,
   ArrowUpRight,
-  CheckCircle2,
   Send,
   AlertCircle,
   LifeBuoy,
+  Lock,
 } from 'lucide-react';
 import RedeemAndSupport from './RedeemAndSupport';
-import { calculateUnlockedCardProfit } from '../context/AuthContext';
+import {
+  calculateLiveCardGrowth,
+  calculateUnlockedCardProfit,
+  getCardLockStatus,
+  toEpochMs,
+  LOCK_IN_DAYS,
+  MONTHLY_RATE,
+  LEVEL_1_REFERRAL_BONUS,
+  LEVEL_2_REFERRAL_BONUS,
+} from '../context/AuthContext';
 
-// ==========================================
-// PAYMENT DETAILS & STORAGE KEYS
-// ==========================================
 const VYOM_PAYMENT_UPI = '9808669522@ybl';
 const VYOM_PAYEE_NAME = 'SHAH ALAM ANSARI';
 const CART_STORAGE_KEY = 'vyom_cart_checkout_v1';
 const NOTIF_READ_STORAGE_KEY = 'vyom_notif_last_seen_v1';
-
-const DAILY_INSIGHTS = [
-  {
-    title: 'Daily Vault Tip • Compounding Consistency',
-    desc: 'Active Capital Cards generate steady daily yield tracking. Keep your linked UPI updated in Profile for smooth 2–72h payouts.',
-  },
-  {
-    title: 'VYOM Network Update • Instant UTR Audit',
-    desc: 'Always submit your exact 12-digit Bank UTR right after UPI payment so our audit team can verify and activate your card faster.',
-  },
-  {
-    title: 'Grow With Your Network • 2-Tier Rewards',
-    desc: 'Invite friends using your personal referral code in the Network tab to unlock Level 1 & Level 2 bonus rewards.',
-  },
-];
 
 const DEFAULT_TIERS = [
   {
@@ -49,55 +40,55 @@ const DEFAULT_TIERS = [
     badge: 'TIER I',
     name: 'Starter',
     capital: 2000,
-    rate: 0.035,
+    rate: MONTHLY_RATE,
     gradient: 'from-[#062C2B] via-[#071D1E] to-[#080C0E]',
-    border: 'border-emerald-400/50',
+    border: 'border-emerald-400/60',
     accent: '#34D399',
-    note: 'Entry capital card • Easy to start',
+    note: 'Entry capital card • 5% monthly • 180d lock-in',
   },
   {
     id: 'growth',
     badge: 'TIER II',
     name: 'Growth',
     capital: 5000,
-    rate: 0.045,
+    rate: MONTHLY_RATE,
     gradient: 'from-[#1E293B] via-[#131924] to-[#0A0D12]',
     border: 'border-slate-400/50',
     accent: '#E2E8F0',
-    note: 'Balanced card for steady monthly growth',
+    note: 'Growth capital card • 5% monthly • 180d lock-in',
   },
   {
     id: 'elite',
     badge: 'TIER III',
     name: 'Elite',
     capital: 10000,
-    rate: 0.055,
+    rate: MONTHLY_RATE,
     gradient: 'from-[#1F2429] via-[#13161A] to-[#090A0C]',
     border: 'border-zinc-400/50',
     accent: '#F4F4F5',
-    note: 'Higher monthly growth card',
+    note: 'Elite capital card • 5% monthly • 180d lock-in',
   },
   {
     id: 'prime',
     badge: 'TIER IV',
     name: 'Prime',
     capital: 50000,
-    rate: 0.07,
+    rate: MONTHLY_RATE,
     gradient: 'from-[#29220A] via-[#171409] to-[#0B0B08]',
     border: 'border-amber-400/55',
     accent: '#FCD34D',
-    note: 'High-capital card with priority payouts',
+    note: 'Prime capital card • 5% monthly • 180d lock-in',
   },
   {
     id: 'signature',
     badge: 'TIER V',
     name: 'Signature',
     capital: 100000,
-    rate: 0.08,
+    rate: MONTHLY_RATE,
     gradient: 'from-[#2A200B] via-[#171208] to-[#0B0A08]',
     border: 'border-[#F0A818]/75',
     accent: '#F0A818',
-    note: 'Top Obsidian Gold card • Highest monthly rate',
+    note: 'Signature capital card • 5% monthly • 180d lock-in',
   },
 ];
 
@@ -118,6 +109,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     logout,
     updateProfile,
     submitCardOrder,
+    requestCardReturn,
     TIER_CONFIG,
   } = auth;
 
@@ -127,14 +119,14 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
   const [selectedCardId, setSelectedCardId] = useState('starter');
   const [ledgerFilter, setLedgerFilter] = useState('all');
 
-  // Full-Screen Inline Redeem & Support View State
   const [showRedeemView, setShowRedeemView] = useState(false);
+  const [supportInitialTab, setSupportInitialTab] = useState('redeem');
 
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isRulesOpen, setIsRulesOpen] = useState(false);
   const [isLedgerOpen, setIsLedgerOpen] = useState(false);
-  const [policyTab, setPolicyTab] = useState('terms');
+
   const [lastSeenNotifSig, setLastSeenNotifSig] = useState(() => {
     try {
       return localStorage.getItem(NOTIF_READ_STORAGE_KEY) || '';
@@ -143,13 +135,13 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     }
   });
 
-  // Profile Edit State
+  // Sync profile inputs once per uid/modal open so background snapshots never overwrite typing (BUG-09)
   const [profileNameInput, setProfileNameInput] = useState('');
   const [profilePhoneInput, setProfilePhoneInput] = useState('');
   const [profileUpiInput, setProfileUpiInput] = useState('');
   const [profileSaving, setProfileSaving] = useState(false);
+  const syncedProfileUidRef = useRef(null);
 
-  // Card Checkout Cart & UTR Recovery State
   const [isCardModalOpen, setIsCardModalOpen] = useState(false);
   const [cartQuantities, setCartQuantities] = useState({
     starter: 0,
@@ -159,14 +151,18 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     signature: 0,
   });
   const [utrInput, setUtrInput] = useState('');
+  const [agreedDisclosure, setAgreedDisclosure] = useState(false);
   const [cardOrderLoading, setCardOrderLoading] = useState(false);
   const [cardOrderError, setCardOrderError] = useState('');
-  const [pendingInspectItem, setPendingInspectItem] = useState(null);
+
+  const [lockAlertModal, setLockAlertModal] = useState(null);
+  const [returnResultModal, setReturnResultModal] = useState(null);
+  const [returningOrderId, setReturningOrderId] = useState(null);
 
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
-  const [tick, setTick] = useState(0);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [tgUser, setTgUser] = useState(null);
 
   useEffect(() => {
@@ -181,19 +177,28 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         setTgUser(tg.initDataUnsafe.user);
       }
     } catch {
-      // Safe fallback when opened in standard browser
+      // Safe fallback outside Telegram
     }
   }, []);
 
   useEffect(() => {
-    if (activeProfile) {
+    const uid = activeProfile?.uid || user?.uid || null;
+    if (!activeProfile || !uid) return;
+    if (syncedProfileUidRef.current !== uid) {
       setProfileNameInput(activeProfile.fullName || '');
       setProfilePhoneInput(activeProfile.phone || '');
       setProfileUpiInput(activeProfile.upiId || '');
+      syncedProfileUidRef.current = uid;
     }
-  }, [activeProfile]);
+  }, [activeProfile, user?.uid]);
 
-  // Restore saved cart / UTR if user returned after opening UPI app or app restart
+  useEffect(() => {
+    if (!isProfileOpen || !activeProfile) return;
+    setProfileNameInput((prev) => (prev === '' && activeProfile.fullName ? activeProfile.fullName : prev));
+    setProfilePhoneInput((prev) => (prev === '' && activeProfile.phone ? activeProfile.phone : prev));
+    setProfileUpiInput((prev) => (prev === '' && activeProfile.upiId ? activeProfile.upiId : prev));
+  }, [isProfileOpen, activeProfile]);
+
   useEffect(() => {
     try {
       const savedRaw = localStorage.getItem(CART_STORAGE_KEY);
@@ -206,11 +211,10 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         setUtrInput(saved.utr);
       }
     } catch {
-      // Ignore storage access errors
+      // Ignore storage errors
     }
   }, []);
 
-  // Persist cart & draft UTR so user never loses progress mid-payment
   useEffect(() => {
     try {
       const hasAnyQty = Object.values(cartQuantities).some((q) => (Number(q) || 0) > 0);
@@ -227,9 +231,14 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         })
       );
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }, [cartQuantities, utrInput]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   const triggerHaptic = (style = 'light') => {
     try {
@@ -239,11 +248,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     }
   };
 
-  useEffect(() => {
-    const timer = setInterval(() => setTick((t) => t + 1), 2200);
-    return () => clearInterval(timer);
-  }, []);
-
   const tiers = useMemo(() => {
     return DEFAULT_TIERS.map((t) => {
       const override = TIER_CONFIG?.[t.id];
@@ -251,7 +255,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         ? {
             ...t,
             capital: Number(override.capital) || t.capital,
-            rate: Number(override.monthlyRate) || t.rate,
+            rate: Number(override.monthlyRate) || MONTHLY_RATE,
           }
         : t;
     });
@@ -274,111 +278,57 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
           ? `ID: ${user.uid.slice(0, 8).toUpperCase()}`
           : user?.email || 'Verified Member';
 
-  const handleTag = tgUser?.username
-    ? `@${tgUser.username}`
-    : user?.email || userIdentityLine;
+  const handleTag = tgUser?.username ? `@${tgUser.username}` : user?.email || userIdentityLine;
 
-  const ownedCardIds = useMemo(() => {
-    return Array.isArray(activeProfile?.activeCards) ? activeProfile.activeCards : [];
-  }, [activeProfile?.activeCards]);
-
-  const pendingCardOrdersCount = useMemo(() => {
-    const list = Array.isArray(activeProfile?.pendingPurchases)
+  // Owned cards ONLY: exclude rejected & capital-returned orders (BUG-04);
+  // keep lock-in & return controls strictly for approved cards (BUG-10)
+  const ownedCardsList = useMemo(() => {
+    const purchases = Array.isArray(activeProfile?.pendingPurchases)
       ? activeProfile.pendingPurchases
       : [];
-    return list.filter((p) => p.status === 'pending').length;
+
+    return purchases
+      .filter((ord) => ord && ord.status !== 'rejected' && !ord.capitalReturned)
+      .map((ord, idx) => {
+        const tierMeta = tiers.find((t) => t.id === ord.cardId) || tiers[0];
+        const isApproved = ord.status === 'approved';
+        const lockStatus = isApproved
+          ? getCardLockStatus(ord, nowTick)
+          : { isUnlocked: false, remainingDays: Number(ord.lockInDays) || LOCK_IN_DAYS };
+        const activatedMs = toEpochMs(ord.activatedAt) ?? toEpochMs(ord.reviewedAt);
+
+        return {
+          uid: ord.orderId || `ord-${idx}`,
+          orderId: ord.orderId,
+          cardId: tierMeta.id,
+          name: ord.cardName || tierMeta.name,
+          badge: tierMeta.badge,
+          capital: Number(ord.amount) || tierMeta.capital,
+          rate: Number(ord.lockedRate) || MONTHLY_RATE,
+          gradient: tierMeta.gradient,
+          border: tierMeta.border,
+          accent: tierMeta.accent,
+          status: isApproved ? 'active' : 'pending',
+          activatedAtMs: activatedMs,
+          requestedAt: ord.requestedAt,
+          bankUtr: ord.bankUtr || '',
+          lockInDays: Number(ord.lockInDays) || LOCK_IN_DAYS,
+          isUnlocked: isApproved ? lockStatus.isUnlocked : false,
+          remainingDays: isApproved ? lockStatus.remainingDays : Number(ord.lockInDays) || LOCK_IN_DAYS,
+          returnRequested: Boolean(ord.returnRequested),
+        };
+      });
+  }, [activeProfile?.pendingPurchases, tiers, nowTick]);
+
+  const rejectedOrdersList = useMemo(() => {
+    const purchases = Array.isArray(activeProfile?.pendingPurchases)
+      ? activeProfile.pendingPurchases
+      : [];
+    return purchases.filter((ord) => ord && ord.status === 'rejected');
   }, [activeProfile?.pendingPurchases]);
 
-  const totalOwnedCards = ownedCardIds.length;
-
-  const portfolioCards = useMemo(() => {
-    const pendingList = Array.isArray(activeProfile?.pendingPurchases)
-      ? activeProfile.pendingPurchases
-      : [];
-    const instances = Array.isArray(activeProfile?.activeCardInstances)
-      ? activeProfile.activeCardInstances
-      : [];
-
-    const cards = [];
-
-    pendingList
-      .filter((ord) => ord?.status === 'pending')
-      .forEach((ord) => {
-        const items =
-          Array.isArray(ord.items) && ord.items.length > 0
-            ? ord.items
-            : [
-                {
-                  cardId: ord.cardId || 'starter',
-                  cardName: ord.cardName || 'Starter',
-                  capital: Number(ord.amount) || 2000,
-                  monthlyRate: Number(ord.lockedRate) || 0.035,
-                  qty: 1,
-                },
-              ];
-
-        items.forEach((it, itemIdx) => {
-          const tierMeta = tiers.find((t) => t.id === it.cardId) || tiers[0];
-          const count = Math.max(1, Number(it.qty) || 1);
-          for (let c = 0; c < count; c++) {
-            cards.push({
-              uid: `${ord.orderId}-${itemIdx}-${c}`,
-              cardId: tierMeta.id,
-              name: tierMeta.name,
-              badge: tierMeta.badge,
-              capital: Number(it.capital) || tierMeta.capital,
-              rate: Number(it.monthlyRate) || tierMeta.rate,
-              gradient: tierMeta.gradient,
-              border: tierMeta.border,
-              accent: tierMeta.accent,
-              status: 'pending',
-              orderId: ord.orderId,
-              bankUtr: ord.bankUtr || '',
-              requestedAt: ord.requestedAt,
-              totalOrderAmount: Number(ord.amount) || tierMeta.capital,
-            });
-          }
-        });
-      });
-
-    if (instances.length > 0) {
-      instances.forEach((inst, i) => {
-        const tierMeta = tiers.find((t) => t.id === inst.cardId) || tiers[0];
-        cards.push({
-          uid: inst.instanceId || `active-inst-${i}`,
-          cardId: tierMeta.id,
-          name: inst.name || tierMeta.name,
-          badge: tierMeta.badge,
-          capital: Number(inst.capital) || tierMeta.capital,
-          rate: Number(inst.rate) || tierMeta.rate,
-          gradient: tierMeta.gradient,
-          border: tierMeta.border,
-          accent: tierMeta.accent,
-          status: 'active',
-          activatedAt: inst.activatedAt || activeProfile?.cardActivatedAt?.[tierMeta.id] || null,
-        });
-      });
-    } else {
-      ownedCardIds.forEach((cid, i) => {
-        const tierMeta = tiers.find((t) => t.id === cid) || tiers[0];
-        cards.push({
-          uid: `active-card-${cid}-${i}`,
-          cardId: tierMeta.id,
-          name: tierMeta.name,
-          badge: tierMeta.badge,
-          capital: tierMeta.capital,
-          rate: tierMeta.rate,
-          gradient: tierMeta.gradient,
-          border: tierMeta.border,
-          accent: tierMeta.accent,
-          status: 'active',
-          activatedAt: activeProfile?.cardActivatedAt?.[tierMeta.id] || null,
-        });
-      });
-    }
-
-    return cards;
-  }, [activeProfile, tiers, ownedCardIds]);
+  const activeOwnedCards = ownedCardsList.filter((c) => c.status === 'active');
+  const pendingOwnedCards = ownedCardsList.filter((c) => c.status === 'pending');
 
   const cartSummary = useMemo(() => {
     const items = tiers
@@ -398,42 +348,14 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     return { items, totalItems, totalAmount };
   }, [tiers, cartQuantities]);
 
-  const baseCapital = useMemo(() => {
-    const direct = Number(
-      activeProfile?.activeCapital ?? activeProfile?.capital ?? activeProfile?.investedAmount ?? 0
-    );
-    if (direct > 0) return direct;
-
-    return ownedCardIds.reduce((sum, id) => {
-      const found = tiers.find((t) => t.id === id);
-      return sum + (found ? found.capital : 0);
-    }, 0);
-  }, [activeProfile, tiers, ownedCardIds]);
-
-  const activeTier = useMemo(() => {
-    const explicit = String(activeProfile?.activeTier || '').toLowerCase();
-    const byName = tiers.find((t) => t.id === explicit);
-    if (byName) return byName;
-
-    let current = tiers[0];
-    for (const t of tiers) {
-      if (baseCapital >= t.capital) current = t;
-    }
-    return current;
-  }, [activeProfile?.activeTier, tiers, baseCapital]);
-
-  const effectiveBase = baseCapital;
-
-  // Includes both referral/availableFund AND matured 30-day card profits
-  const maturedCardProfit = useMemo(
-    () => calculateUnlockedCardProfit(activeProfile),
-    [activeProfile]
+  const netLiveGrowth = useMemo(
+    () => calculateLiveCardGrowth(activeProfile, nowTick),
+    [activeProfile, nowTick]
   );
 
-  const totalProfit = Number(
-    activeProfile?.totalProfit ??
-      activeProfile?.yieldEarned ??
-      Number(activeProfile?.availableFund ?? 0) + maturedCardProfit
+  const maturedCardProfit = useMemo(
+    () => calculateUnlockedCardProfit(activeProfile, nowTick),
+    [activeProfile, nowTick]
   );
 
   const pendingRedeemsList = Array.isArray(activeProfile?.pendingRedeems)
@@ -455,124 +377,61 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     )
   );
 
-  const liveMetrics = useMemo(() => {
-    if (effectiveBase <= 0 && totalProfit <= 0) {
-      return {
-        liveTotal: 0,
-        liveDelta: 0,
-        liveRatePct: (activeTier.rate * 100).toFixed(2),
-      };
-    }
-
-    const monthlyGain = effectiveBase * activeTier.rate;
-    const secondDrift = (monthlyGain / (30 * 86400)) * tick;
-    const waveA = Math.sin(tick * 0.9) * (effectiveBase * 0.00014);
-    const waveB = Math.cos(tick * 0.65) * 0.03;
-
-    const liveTotal = Math.max(0, effectiveBase + totalProfit + secondDrift + waveA);
-    const liveDelta = Math.max(0, monthlyGain / 30 + waveA * 0.35);
-    const liveRatePct = (activeTier.rate * 100 + waveB).toFixed(2);
-
-    return {
-      liveTotal,
-      liveDelta,
-      liveRatePct,
-    };
-  }, [effectiveBase, totalProfit, activeTier.rate, tick]);
-
   const referralCode =
     activeProfile?.referralCode ||
     activeProfile?.refCode ||
     (user?.uid ? `VYOM-${user.uid.slice(0, 6).toUpperCase()}` : 'VYOM-NODE');
 
-  const inviteUrl = `${typeof window !== 'undefined' ? window.location.origin : 'https://vyom-network.vercel.app'}?ref=${referralCode}`;
+  const inviteUrl = `${
+    typeof window !== 'undefined' ? window.location.origin : 'https://vyom-network.vercel.app'
+  }?ref=${referralCode}`;
 
   const directJoins = Number(activeProfile?.referralCount ?? 0);
   const secondaryJoins = Number(activeProfile?.secondaryCount ?? 0);
-  const referralEarnings = Number(activeProfile?.referralEarnings ?? 0);
 
   const notifications = useMemo(() => {
     const items = [];
-
-    const pendingList = Array.isArray(activeProfile?.pendingPurchases)
-      ? activeProfile.pendingPurchases.filter((p) => p?.status === 'pending')
-      : [];
-
-    pendingList.forEach((ord) => {
+    pendingOwnedCards.forEach((ord) => {
       items.push({
         id: `pending-${ord.orderId}`,
-        category: 'Action & Audit',
+        category: 'Pending',
         tone: 'amber',
-        title: `Card Pending Verification • ${ord.cardName || 'Capital Card'}`,
-        desc: `Order ${ord.orderId} (${formatINR(ord.amount, 0)}) is currently Approval Pending because our audit team is verifying your Bank UTR (${ord.bankUtr || 'submitted'}) with bank records. Activation completes within 2 to 48 hours.`,
-        time: ord.requestedAt
-          ? new Date(ord.requestedAt).toLocaleTimeString('en-IN', {
-              hour: '2-digit',
-              minute: '2-digit',
-            })
-          : 'In Review',
+        title: `Verification Pending • ${formatINR(ord.capital, 0)}`,
+        desc: `Order ${ord.orderId} is awaiting admin activation (${ord.lockInDays}-day lock-in starts on approval).`,
+        time: 'In Review',
+      });
+    });
+
+    rejectedOrdersList.forEach((ord) => {
+      items.push({
+        id: `rejected-${ord.orderId}`,
+        category: 'Rejected',
+        tone: 'rose',
+        title: `Order Rejected • ${formatINR(ord.amount, 0)}`,
+        desc: `Order ${ord.orderId} (UTR ${ord.bankUtr || 'N/A'}) was rejected. Check UTR or contact Help & Support.`,
+        time: 'Rejected',
       });
     });
 
     const rawHistory = Array.isArray(activeProfile?.history) ? activeProfile.history : [];
-    rawHistory.slice(0, 6).forEach((h, idx) => {
-      const titleText = h.type || 'Account Activity';
-      const lower = titleText.toLowerCase();
-      if (lower.includes('order submitted')) return;
+    rawHistory.slice(0, 5).forEach((h, idx) => {
       items.push({
         id: h.refId || `act-${idx}`,
-        category: lower.includes('activated')
-          ? 'Card Active'
-          : lower.includes('withdraw')
-            ? 'Payout'
-            : 'Activity',
-        tone: lower.includes('activated') ? 'emerald' : 'gold',
-        title: titleText,
+        category: 'Update',
+        tone: 'emerald',
+        title: h.type || 'Account Update',
         desc: h.detail || 'Recorded on your VYOM account.',
         time: h.date
-          ? new Date(h.date).toLocaleDateString('en-IN', {
-              day: 'numeric',
-              month: 'short',
-            })
+          ? new Date(h.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
           : 'Recent',
       });
     });
 
-    const dayIndex = Math.floor(Date.now() / 86400000) % DAILY_INSIGHTS.length;
-    const dailyNote = DAILY_INSIGHTS[dayIndex];
-    items.push({
-      id: `daily-note-${dayIndex}`,
-      category: 'Daily Update',
-      tone: 'blue',
-      title: dailyNote.title,
-      desc: dailyNote.desc,
-      time: 'Today',
-    });
-
-    items.push({
-      id: 'welcome-congrats',
-      category: 'Welcome',
-      tone: 'emerald',
-      title: `Congratulations ${displayName}! Welcome to VYOM`,
-      desc: 'Your VYOM Network account is verified and ready. Select any Capital Card anytime to start growing your capital.',
-      time: activeProfile?.joinDate
-        ? new Date(activeProfile.joinDate).toLocaleDateString('en-IN', {
-            day: 'numeric',
-            month: 'short',
-          })
-        : 'Joined',
-    });
-
     return items;
-  }, [activeProfile, displayName]);
+  }, [pendingOwnedCards, rejectedOrdersList, activeProfile?.history]);
 
-  const notifSignature = useMemo(
-    () => notifications.map((n) => n.id).join('|'),
-    [notifications]
-  );
-
-  const hasUnreadNotifications =
-    notifications.length > 0 && lastSeenNotifSig !== notifSignature;
+  const notifSignature = useMemo(() => notifications.map((n) => n.id).join('|'), [notifications]);
+  const hasUnreadNotifications = notifications.length > 0 && lastSeenNotifSig !== notifSignature;
 
   const handleOpenNotifications = () => {
     triggerHaptic('medium');
@@ -581,13 +440,12 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     try {
       localStorage.setItem(NOTIF_READ_STORAGE_KEY, notifSignature);
     } catch {
-      // Ignore storage errors
+      // Ignore
     }
   };
 
   const ledgerItems = useMemo(() => {
     const rawHistory = Array.isArray(activeProfile?.history) ? activeProfile.history : [];
-
     if (rawHistory.length > 0) {
       return rawHistory.map((item, idx) => {
         const amt = Number(item.amount ?? 0);
@@ -604,19 +462,18 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         };
       });
     }
-
     return [
       {
         id: 'account-ready',
         title: 'VYOM Account Ready',
-        detail: `Buy a Capital Card to begin (${totalOwnedCards} active cards)`,
+        detail: 'Activate a Capital Card to start per-second growth.',
         amount: 0,
         isWithdrawal: false,
         status: 'Ready',
         date: 'Today',
       },
     ];
-  }, [activeProfile?.history, totalOwnedCards]);
+  }, [activeProfile?.history]);
 
   const filteredLedger = useMemo(() => {
     if (ledgerFilter === 'credits') return ledgerItems.filter((i) => !i.isWithdrawal);
@@ -634,13 +491,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
-      } else {
-        const area = document.createElement('textarea');
-        area.value = text;
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand('copy');
-        document.body.removeChild(area);
       }
       if (type === 'code') {
         setCopiedCode(true);
@@ -660,8 +510,10 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
   const handleTelegramShare = () => {
     triggerHaptic('medium');
-    const shareText = `Join me on VYOM Network! Use my invite code ${referralCode} to get started:`;
-    const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(shareText)}`;
+    const shareText = `Join me on VYOM Network! Use my invite code ${referralCode}:`;
+    const tgShareUrl = `https://t.me/share/url?url=${encodeURIComponent(
+      inviteUrl
+    )}&text=${encodeURIComponent(shareText)}`;
     try {
       if (window.Telegram?.WebApp?.openTelegramLink) {
         window.Telegram?.WebApp?.openTelegramLink(tgShareUrl);
@@ -684,7 +536,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
   const handleLaunchUpiIntent = () => {
     if (cartSummary.totalAmount <= 0) {
-      setCardOrderError('Please add at least one card to your cart before paying.');
+      setCardOrderError('Please select at least one card first.');
       return;
     }
     triggerHaptic('medium');
@@ -708,19 +560,21 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       onOpenDeposit(tier);
       return;
     }
-    if (tier?.id) {
+    const resolvedTier = tier || inspectedCard || tiers[0];
+    if (resolvedTier?.id) {
       setCartQuantities((prev) => {
         if (ensureTierSelected) {
           return {
             ...prev,
-            [tier.id]: Math.max(1, parseInt(prev[tier.id] ?? 0, 10) || 0),
+            [resolvedTier.id]: Math.max(1, parseInt(prev[resolvedTier.id] ?? 0, 10) || 0),
           };
         }
         const hasExisting = Object.values(prev).some((q) => (Number(q) || 0) > 0);
         if (hasExisting) return prev;
-        return { ...prev, [tier.id]: 1 };
+        return { ...prev, [resolvedTier.id]: 1 };
       });
     }
+    setAgreedDisclosure(false);
     setCardOrderError('');
     setIsCardModalOpen(true);
   };
@@ -732,6 +586,10 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
     if (cartSummary.items.length === 0) {
       setCardOrderError('Please select at least one card in your cart.');
+      return;
+    }
+    if (!agreedDisclosure) {
+      setCardOrderError('Please tick "I Agree" to accept the 180-day lock-in and risk disclosure.');
       return;
     }
 
@@ -748,13 +606,14 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
     setCardOrderLoading(true);
     try {
-      const res = await submitCardOrder(cartSummary.items, cleanUtr);
+      const res = await submitCardOrder(cartSummary.items, cleanUtr, agreedDisclosure);
       if (res?.error) {
         setCardOrderError(res.error);
       } else {
         triggerHaptic('medium');
         setIsCardModalOpen(false);
         setUtrInput('');
+        setAgreedDisclosure(false);
         setCartQuantities({
           starter: 0,
           growth: 0,
@@ -763,13 +622,73 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
           signature: 0,
         });
         localStorage.removeItem(CART_STORAGE_KEY);
-        showToast('Order submitted — card added with Approval Pending');
+        showToast(
+          res?.partialSync
+            ? 'Order recorded; syncing latest status...'
+            : 'Order submitted • Pending admin activation'
+        );
       }
     } catch (err) {
       setCardOrderError(err?.message || 'Could not submit card order.');
     } finally {
       setCardOrderLoading(false);
     }
+  };
+
+  const handleCardReturnClick = async (cardItem) => {
+    triggerHaptic('medium');
+
+    if (cardItem.status !== 'active') {
+      setLockAlertModal({
+        cardName: cardItem.name,
+        oneLineInfo: `${cardItem.name} is still pending admin activation; ${cardItem.lockInDays}-day lock-in starts after activation.`,
+        supportNote: 'For more information about activation and lock-in rules, please visit Help & Support.',
+      });
+      return;
+    }
+
+    if (!cardItem.isUnlocked) {
+      setLockAlertModal({
+        cardName: cardItem.name,
+        oneLineInfo: `Card capital is locked for ${cardItem.lockInDays} days (${cardItem.remainingDays} days left).`,
+        supportNote: 'For more information about lock-in rules, please visit Help & Support.',
+      });
+      return;
+    }
+
+    if (cardItem.returnRequested) {
+      showToast('Capital return request already sent to Admin');
+      return;
+    }
+
+    if (typeof requestCardReturn !== 'function') {
+      showToast('Capital return service unavailable');
+      return;
+    }
+
+    setReturningOrderId(cardItem.orderId);
+    try {
+      const res = await requestCardReturn(cardItem.orderId, activeProfile?.upiId);
+      if (res?.error) {
+        showToast(res.error);
+      } else {
+        setReturnResultModal({
+          cardName: cardItem.name,
+          capital: cardItem.capital,
+          message:
+            res.message ||
+            'Capital withdrawal request sent to Admin for approval. Once approved, amount will be sent to your payout/wallet.',
+        });
+      }
+    } finally {
+      setReturningOrderId(null);
+    }
+  };
+
+  const openHelpAndSupport = () => {
+    setLockAlertModal(null);
+    setSupportInitialTab('support');
+    setShowRedeemView(true);
   };
 
   const handleSaveProfile = async (e) => {
@@ -800,19 +719,20 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
       onOpenWithdraw();
       return;
     }
+    setSupportInitialTab('redeem');
     setShowRedeemView(true);
   };
 
   const inspectedCard = tiers.find((t) => t.id === selectedCardId) || tiers[0];
 
-  // ==========================================
-  // FULL-SCREEN INLINE REDEEM & SUPPORT VIEW
-  // ==========================================
   if (showRedeemView) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#090D0C] text-white overflow-y-auto flex flex-col">
         <div className="w-full max-w-md mx-auto flex-1 px-4 py-4 pb-12">
-          <RedeemAndSupport onBack={() => setShowRedeemView(false)} />
+          <RedeemAndSupport
+            initialSection={supportInitialTab}
+            onBack={() => setShowRedeemView(false)}
+          />
         </div>
       </div>
     );
@@ -820,20 +740,16 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
   return (
     <div className="h-[100dvh] w-full bg-[#090D0C] text-white font-sans antialiased selection:bg-[#D4AF37] selection:text-black flex flex-col justify-between overflow-hidden relative select-none">
-      {/* Ambient Emerald & Golden Radial Glows */}
       <div className="fixed -top-24 left-1/2 -translate-x-1/2 w-[min(92vw,440px)] h-56 bg-emerald-500/[0.10] blur-[100px] rounded-full pointer-events-none z-0" />
       <div className="fixed top-28 left-1/2 -translate-x-1/2 w-[320px] h-[200px] bg-[#D4AF37]/[0.08] blur-[95px] rounded-full pointer-events-none z-0" />
 
-      {/* Toast Feedback */}
       {toastMsg && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-[#101714] border border-[#D4AF37]/60 text-[#F1D77A] px-4 py-1.5 rounded-full text-[11px] font-bold shadow-2xl whitespace-nowrap">
           {toastMsg}
         </div>
       )}
 
-      {/* ===================================================================== */}
-      {/* 1. TOP HEADER BAR                                                     */}
-      {/* ===================================================================== */}
+      {/* 1. TOP HEADER BAR */}
       <header className="w-full max-w-md mx-auto px-4 pt-3 pb-2.5 flex items-center justify-between border-b border-white/[0.07] relative z-30 shrink-0">
         <button
           type="button"
@@ -848,14 +764,10 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-extrabold text-white truncate">
-                {displayName}
-              </span>
+              <span className="text-xs font-extrabold text-white truncate">{displayName}</span>
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
             </div>
-            <p className="text-[10px] text-[#9AA69D] truncate font-mono">
-              {userIdentityLine}
-            </p>
+            <p className="text-[10px] text-[#9AA69D] truncate font-mono">{userIdentityLine}</p>
           </div>
         </button>
 
@@ -883,19 +795,11 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
             }`}
           >
             <Bell
-              className={`w-4 h-4 ${
-                hasUnreadNotifications ? 'text-emerald-300' : 'text-current'
-              }`}
+              className={`w-4 h-4 ${hasUnreadNotifications ? 'text-emerald-300' : 'text-current'}`}
             />
             <span className="text-[10px] font-extrabold font-mono text-emerald-300">
               {notifications.length}
             </span>
-            {hasUnreadNotifications && (
-              <span className="absolute -top-0.5 -right-0.5 flex h-2.5 w-2.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400 border border-[#090D0C]" />
-              </span>
-            )}
           </button>
 
           <button
@@ -911,108 +815,138 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       </header>
 
-      {/* ===================================================================== */}
-      {/* 2. MAIN VIEWPORT (3 TABS: VAULT, CARDS, NETWORK)                      */}
-      {/* ===================================================================== */}
-      <main className="flex-1 w-full max-w-md mx-auto px-4 flex flex-col justify-center overflow-hidden relative z-10">
+      {/* 2. MAIN VIEWPORT */}
+      <main className="flex-1 w-full max-w-md mx-auto px-4 flex flex-col justify-start pt-2 pb-2 overflow-y-auto relative z-10">
         {activeTab === 'dashboard' && (
-          <div className="flex flex-col justify-between h-full max-h-[530px] py-1 space-y-3 overflow-y-auto">
-            <section className="rounded-3xl border border-white/75 bg-gradient-to-br from-[#F8FAFC] via-[#E2E8F0] to-[#CBD5E1] p-5 shadow-[0_22px_50px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.95)] flex flex-col justify-between relative overflow-hidden shrink-0">
-              <div className="absolute -top-12 -right-12 w-36 h-36 rounded-full bg-white/50 blur-2xl pointer-events-none" />
-
+          <div className="flex flex-col space-y-3 py-1">
+            <section className="rounded-3xl border border-white/75 bg-gradient-to-br from-[#F8FAFC] via-[#E2E8F0] to-[#CBD5E1] p-5 shadow-[0_22px_50px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.95)] flex flex-col justify-between relative overflow-hidden">
               <div className="flex items-center justify-between relative z-10">
                 <span className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-slate-600">
-                  Live Growth
+                  Net Growth
                 </span>
-                <span className="rounded-full border border-slate-900/15 bg-slate-900/[0.06] px-2.5 py-0.5 text-[10px] font-extrabold text-slate-900">
-                  {totalOwnedCards > 0
-                    ? `${totalOwnedCards} Card${totalOwnedCards > 1 ? 's' : ''} Active`
-                    : pendingCardOrdersCount > 0
-                      ? 'Pending Verification'
-                      : 'No Card Active'}
+                <span className="text-[10px] font-mono font-bold text-emerald-700">
+                  5.00% / mo
                 </span>
               </div>
 
-              <div className="my-4 text-center relative z-10">
+              <div className="my-5 text-center relative z-10">
                 <p className="font-mono text-[clamp(30px,9vw,40px)] font-black tracking-tight text-slate-950 leading-none tabular-nums">
-                  +{formatINR(liveMetrics.liveDelta, 2)}
-                  <span className="text-xs font-bold text-slate-600"> / day</span>
+                  +{formatINR(netLiveGrowth, 4)}
                 </p>
-
-                <div className="mt-2.5 inline-flex items-center gap-2 rounded-full bg-slate-900/[0.08] border border-slate-900/10 px-3 py-1 text-[11px] font-bold">
-                  <span className="text-emerald-700 font-mono">
-                    {liveMetrics.liveRatePct}% / mo
-                  </span>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-900/10 grid grid-cols-2 gap-2 text-[10px] relative z-10">
-                <div>
-                  <span className="block font-semibold text-slate-600">Total Capital</span>
-                  <span className="font-mono font-black text-slate-950 text-xs tabular-nums">
-                    {formatINR(effectiveBase, 0)}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="block font-semibold text-slate-600">Total Profit</span>
-                  <span className="font-mono font-black text-emerald-700 text-xs tabular-nums">
-                    {formatINR(totalProfit, 2)}
-                  </span>
-                </div>
               </div>
             </section>
 
-            {portfolioCards.length > 0 && (
-              <section className="rounded-2xl border border-white/[0.08] bg-[#101714] p-3 space-y-2 shrink-0">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-extrabold text-white">
-                    Your Cards ({portfolioCards.length})
+            {/* REJECTED ORDERS NOTICE BANNER (BUG-04) */}
+            {rejectedOrdersList.length > 0 && (
+              <div className="rounded-2xl border border-rose-500/35 bg-rose-500/10 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-extrabold text-rose-300">
+                    {rejectedOrdersList.length} Card Order(s) Rejected
+                  </p>
+                  <p className="text-[10px] text-rose-200/80 truncate">
+                    Check UTR details or open Help &amp; Support for assistance.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openHelpAndSupport}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/30 text-[10px] font-bold text-rose-200 shrink-0"
+                >
+                  Support
+                </button>
+              </div>
+            )}
+
+            {/* OWNED CARDS LIST (ACTIVE & PENDING ONLY) */}
+            {ownedCardsList.length > 0 && (
+              <section className="space-y-2">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-zinc-400">
+                    Your Cards ({ownedCardsList.length})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('cards')}
-                    className="text-[10px] font-bold text-[#F1D77A] hover:underline"
-                  >
-                    Manage
-                  </button>
                 </div>
 
-                <div className="flex gap-2 overflow-x-auto pb-0.5">
-                  {portfolioCards.map((pc) => {
-                    const isPending = pc.status === 'pending';
+                <div className="space-y-2.5">
+                  {ownedCardsList.map((card) => {
+                    const isPending = card.status === 'pending';
+                    const activeDateStr = isPending
+                      ? 'Pending Activation'
+                      : card.activatedAtMs
+                        ? new Date(card.activatedAtMs).toLocaleDateString('en-IN', {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                          })
+                        : 'Active';
+
                     return (
-                      <button
-                        key={pc.uid}
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light');
-                          setSelectedCardId(pc.cardId);
-                          if (isPending) setPendingInspectItem(pc);
-                        }}
-                        className={`shrink-0 rounded-xl border px-3 py-2 text-left min-w-[140px] transition active:scale-95 ${
-                          isPending
-                            ? 'border-amber-400/45 bg-amber-500/[0.08]'
-                            : 'border-emerald-400/35 bg-emerald-500/[0.07]'
-                        }`}
+                      <div
+                        key={card.uid}
+                        className={`rounded-2xl bg-gradient-to-br ${card.gradient} border ${card.border} p-3.5 shadow-lg space-y-2.5`}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="text-xs font-extrabold text-white truncate">
-                            {pc.name}
-                          </span>
-                          <span
-                            className={`text-[8px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${
-                              isPending
-                                ? 'bg-amber-400/20 text-amber-300'
-                                : 'bg-emerald-400/20 text-emerald-300'
-                            }`}
-                          >
-                            {isPending ? 'Pending' : 'Active'}
-                          </span>
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span
+                                style={{ color: card.accent }}
+                                className="text-sm font-black tracking-wide"
+                              >
+                                {card.name}
+                              </span>
+                              <span
+                                className={`text-[8px] font-black uppercase px-2 py-0.5 rounded-full border ${
+                                  isPending
+                                    ? 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                                    : 'bg-emerald-400/20 text-emerald-300 border-emerald-400/40'
+                                }`}
+                              >
+                                {isPending ? 'Pending' : 'Active'}
+                              </span>
+                            </div>
+                            <p className="text-base font-mono font-black text-white mt-0.5">
+                              {formatINR(card.capital, 0)}
+                            </p>
+                          </div>
+
+                          <div className="text-right text-[10px] font-mono">
+                            <p className="text-[#E5C158] font-bold">
+                              {(card.rate * 100).toFixed(0)}% p.m.
+                            </p>
+                            <p className="text-zinc-300">
+                              {isPending ? 'Starts on Activation' : `${card.lockInDays} Days Lock-in`}
+                            </p>
+                          </div>
                         </div>
-                        <p className="text-[11px] font-mono font-bold text-zinc-200 mt-1">
-                          {formatINR(pc.capital, 0)}
-                        </p>
-                      </button>
+
+                        <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-mono text-zinc-400">
+                            {isPending ? 'Status:' : 'Active Date:'}{' '}
+                            <strong className="text-zinc-200">{activeDateStr}</strong>
+                          </span>
+
+                          {!isPending && (
+                            <button
+                              type="button"
+                              disabled={!card.isUnlocked || returningOrderId === card.orderId}
+                              onClick={() => handleCardReturnClick(card)}
+                              className={`px-3 py-1.5 rounded-xl text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1 transition ${
+                                card.isUnlocked
+                                  ? 'bg-[#E5C158] text-black hover:opacity-95 active:scale-95'
+                                  : 'bg-white/[0.06] text-zinc-400 border border-white/10 opacity-75'
+                              }`}
+                            >
+                              {!card.isUnlocked && <Lock className="w-3 h-3" />}
+                              <span>
+                                {card.returnRequested
+                                  ? 'Return Requested'
+                                  : returningOrderId === card.orderId
+                                    ? 'Submitting...'
+                                    : 'Return'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -1021,7 +955,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
             <button
               type="button"
-              onClick={() => handleOpenCardOrder(activeTier)}
+              onClick={() => handleOpenCardOrder(inspectedCard)}
               className="w-full min-h-[46px] bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold py-3 px-4 rounded-xl text-xs shadow-[0_8px_25px_rgba(212,175,55,0.22),inset_0_1px_0_rgba(255,255,255,0.45)] active:scale-[0.98] transition flex items-center justify-center gap-2 shrink-0"
             >
               <CreditCard className="w-4 h-4" />
@@ -1031,71 +965,22 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         )}
 
         {activeTab === 'cards' && (
-          <div className="flex flex-col justify-between h-full max-h-[530px] py-1 space-y-3 overflow-y-auto">
+          <div className="flex flex-col space-y-3 py-1">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-extrabold text-white">Capital Cards Portfolio</h2>
+                <h2 className="text-sm font-extrabold text-white">Capital Cards</h2>
                 <p className="text-[10px] text-[#9AA69D]">
-                  30-day lock-in per card • 100% full payout after maturity
+                  5% monthly growth • {LOCK_IN_DAYS}-day capital lock-in
                 </p>
               </div>
               <span className="rounded-full border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-2.5 py-0.5 text-[9px] font-bold text-[#F1D77A] font-mono">
-                {totalOwnedCards} Active{pendingCardOrdersCount > 0 ? ` • ${pendingCardOrdersCount} Pending` : ''}
+                {activeOwnedCards.length} Active
               </span>
             </div>
-
-            {portfolioCards.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-[9px] font-bold uppercase tracking-wider text-zinc-400">
-                  Your Cards ({portfolioCards.length})
-                </p>
-                <div className="flex gap-2 overflow-x-auto pb-1">
-                  {portfolioCards.map((pc) => {
-                    const isPending = pc.status === 'pending';
-                    return (
-                      <button
-                        key={pc.uid}
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light');
-                          setSelectedCardId(pc.cardId);
-                          if (isPending) setPendingInspectItem(pc);
-                        }}
-                        className={`shrink-0 rounded-xl border p-2.5 text-left min-w-[148px] transition active:scale-95 ${
-                          isPending
-                            ? 'border-amber-400/50 bg-amber-500/[0.08]'
-                            : 'border-emerald-400/40 bg-emerald-500/[0.07]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="text-xs font-extrabold text-white">{pc.name}</span>
-                          <span
-                            className={`text-[8px] font-black uppercase px-1.5 py-0.5 rounded ${
-                              isPending
-                                ? 'bg-amber-400/20 text-amber-300 border border-amber-400/35'
-                                : 'bg-emerald-400/20 text-emerald-300 border border-emerald-400/35'
-                            }`}
-                          >
-                            {isPending ? 'Approval Pending' : 'Active'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] font-mono font-bold text-zinc-200 mt-1">
-                          {formatINR(pc.capital, 0)}
-                        </p>
-                        <p className="text-[9px] text-zinc-400 mt-0.5">
-                          {isPending ? 'Tap for verification info' : `${(pc.rate * 100).toFixed(1)}% / mo`}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
 
             <div className="flex gap-2.5 overflow-x-auto pb-1 snap-x">
               {tiers.map((card) => {
                 const isSelected = inspectedCard.id === card.id;
-                const isOwned = ownedCardIds.includes(card.id);
                 return (
                   <button
                     key={card.id}
@@ -1115,11 +1000,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                       >
                         {card.badge}
                       </span>
-                      {isOwned && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-400/20 text-emerald-300 text-[7px] font-extrabold">
-                          ACTIVE
-                        </span>
-                      )}
                     </div>
 
                     <div>
@@ -1132,7 +1012,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                     <div className="pt-1.5 border-t border-white/10 flex items-center justify-between text-[9px]">
                       <span className="text-zinc-400">Monthly</span>
                       <span style={{ color: card.accent }} className="font-extrabold">
-                        {(card.rate * 100).toFixed(1)}%
+                        {(card.rate * 100).toFixed(0)}%
                       </span>
                     </div>
                   </button>
@@ -1144,7 +1024,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-xs font-extrabold text-white">
-                    {inspectedCard.name} Card • {formatINR(inspectedCard.capital, 0)}
+                    {inspectedCard.name} • {formatINR(inspectedCard.capital, 0)}
                   </p>
                   <p className="text-[10px] text-[#9AA69D] mt-0.5">{inspectedCard.note}</p>
                 </div>
@@ -1152,7 +1032,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                   style={{ color: inspectedCard.accent }}
                   className="text-xs font-extrabold font-mono"
                 >
-                  {(inspectedCard.rate * 100).toFixed(1)}%/mo
+                  {(inspectedCard.rate * 100).toFixed(0)}%/mo
                 </span>
               </div>
 
@@ -1161,38 +1041,33 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                 onClick={() => handleOpenCardOrder(inspectedCard, true)}
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold text-xs active:scale-[0.98] transition"
               >
-                Add {inspectedCard.name} to Cart ({formatINR(inspectedCard.capital, 0)})
+                Select {inspectedCard.name} ({formatINR(inspectedCard.capital, 0)})
               </button>
             </div>
           </div>
         )}
 
         {activeTab === 'network' && (
-          <div className="flex flex-col justify-between h-full max-h-[530px] py-1 space-y-3">
+          <div className="flex flex-col space-y-3 py-1">
             <div className="rounded-2xl border border-white/[0.09] bg-[#101714] p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-extrabold text-white">Referral Network</h2>
-                  <p className="text-[10px] text-[#9AA69D]">
-                    Earn ₹200 Level 1 &amp; ₹100 Level 2 rewards
-                  </p>
-                </div>
-                <span className="text-xs font-mono font-extrabold text-[#F1D77A]">
-                  {formatINR(referralEarnings, 0)}
-                </span>
+              <div>
+                <h2 className="text-sm font-extrabold text-white">Referral Programme</h2>
+                <p className="text-[10px] text-[#9AA69D]">
+                  Per active card referral bonus (approved bonus adds to net growth)
+                </p>
               </div>
 
               <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-xl bg-[#090E0C] border border-white/[0.07] p-2.5">
-                  <span className="text-[9px] text-[#9AA69D] block">Level 1 Direct</span>
-                  <span className="text-sm font-extrabold text-white font-mono">
-                    {directJoins} Members
+                <div className="rounded-xl bg-[#090E0C] border border-white/[0.07] p-3">
+                  <span className="text-[9px] text-[#9AA69D] block">Level 1 ({directJoins})</span>
+                  <span className="text-base font-extrabold text-emerald-300 font-mono">
+                    ₹{LEVEL_1_REFERRAL_BONUS}
                   </span>
                 </div>
-                <div className="rounded-xl bg-[#090E0C] border border-white/[0.07] p-2.5">
-                  <span className="text-[9px] text-[#9AA69D] block">Level 2 Team</span>
-                  <span className="text-sm font-extrabold text-white font-mono">
-                    {secondaryJoins} Members
+                <div className="rounded-xl bg-[#090E0C] border border-white/[0.07] p-3">
+                  <span className="text-[9px] text-[#9AA69D] block">Level 2 ({secondaryJoins})</span>
+                  <span className="text-base font-extrabold text-[#F1D77A] font-mono">
+                    ₹{LEVEL_2_REFERRAL_BONUS}
                   </span>
                 </div>
               </div>
@@ -1248,9 +1123,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         )}
       </main>
 
-      {/* ===================================================================== */}
-      {/* 3. BOTTOM 3-TAB NAVIGATION BAR (Vault, Cards, Network)                */}
-      {/* ===================================================================== */}
+      {/* 3. BOTTOM 3-TAB BAR */}
       <nav className="w-full max-w-md mx-auto px-4 pt-2 pb-3 border-t border-white/[0.07] bg-[#090D0C]/95 backdrop-blur-xl relative z-30 shrink-0">
         <div className="grid grid-cols-3 gap-2">
           {[
@@ -1282,9 +1155,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       </nav>
 
-      {/* ===================================================================== */}
-      {/* 4. E-COMMERCE MULTI-CARD CART + UPI INTENT + UTR RECOVERY MODAL       */}
-      {/* ===================================================================== */}
+      {/* 4. CARD CART + 180-DAY LOCK-IN & RISK DISCLOSURE MODAL */}
       {isCardModalOpen && (
         <div
           onClick={() => setIsCardModalOpen(false)}
@@ -1297,7 +1168,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
             <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
               <div>
                 <span className="text-[9px] font-extrabold uppercase tracking-wider text-[#E5C158]">
-                  Card Cart Checkout • {cartSummary.totalItems} Card(s)
+                  Card Order • {cartSummary.totalItems} Card(s)
                 </span>
                 <h3 className="text-sm font-extrabold text-white mt-0.5">
                   Total Payable: {formatINR(cartSummary.totalAmount, 0)}
@@ -1312,57 +1183,50 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            <div className="space-y-1.5">
-              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                Select Cards for Your Cart
-              </p>
-              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
-                {tiers.map((t) => {
-                  const qty = cartQuantities[t.id] || 0;
-                  return (
-                    <div
-                      key={t.id}
-                      className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
-                        qty > 0
-                          ? 'border-[#D4AF37]/45 bg-[#D4AF37]/[0.08]'
-                          : 'border-white/[0.07] bg-[#090E0C]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold text-white truncate">
-                          {t.name}{' '}
-                          <span className="text-[10px] text-zinc-400 font-mono">
-                            ({formatINR(t.capital, 0)})
-                          </span>
-                        </p>
-                        <p className="text-[9px] text-emerald-300 font-mono">
-                          {(t.rate * 100).toFixed(1)}% / mo
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => updateCartQty(t.id, -1)}
-                          className="w-6 h-6 rounded-lg bg-white/[0.07] text-white font-bold text-xs flex items-center justify-center active:scale-95"
-                        >
-                          −
-                        </button>
-                        <span className="w-5 text-center font-mono text-xs font-extrabold text-white">
-                          {qty}
+            <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+              {tiers.map((t) => {
+                const qty = cartQuantities[t.id] || 0;
+                return (
+                  <div
+                    key={t.id}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
+                      qty > 0
+                        ? 'border-[#D4AF37]/45 bg-[#D4AF37]/[0.08]'
+                        : 'border-white/[0.07] bg-[#090E0C]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">
+                        {t.name}{' '}
+                        <span className="text-[10px] text-zinc-400 font-mono">
+                          ({formatINR(t.capital, 0)})
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => updateCartQty(t.id, 1)}
-                          className="w-6 h-6 rounded-lg bg-[#D4AF37] text-[#17130A] font-black text-xs flex items-center justify-center active:scale-95"
-                        >
-                          +
-                        </button>
-                      </div>
+                      </p>
+                      <p className="text-[9px] text-emerald-300 font-mono">5% / mo • 180d lock-in</p>
                     </div>
-                  );
-                })}
-              </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => updateCartQty(t.id, -1)}
+                        className="w-6 h-6 rounded-lg bg-white/[0.07] text-white font-bold text-xs flex items-center justify-center active:scale-95"
+                      >
+                        −
+                      </button>
+                      <span className="w-5 text-center font-mono text-xs font-extrabold text-white">
+                        {qty}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => updateCartQty(t.id, 1)}
+                        className="w-6 h-6 rounded-lg bg-[#D4AF37] text-[#17130A] font-black text-xs flex items-center justify-center active:scale-95"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
             <div className="rounded-xl bg-[#090E0C] border border-emerald-400/25 p-3 space-y-2">
@@ -1375,7 +1239,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                 <span>Pay {formatINR(cartSummary.totalAmount, 0)} with UPI</span>
               </button>
 
-              <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-0.5">
+              <div className="flex items-center justify-between text-[10px] text-zinc-400">
                 <span className="truncate">
                   UPI: <strong className="font-mono text-zinc-200">{VYOM_PAYMENT_UPI}</strong>
                 </span>
@@ -1387,9 +1251,25 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                   Copy UPI ID
                 </button>
               </div>
-              <p className="text-[9px] text-zinc-500 leading-snug">
-                Already paid earlier or returning after payment? Your cart is saved—enter UTR below anytime.
+            </div>
+
+            <div className="rounded-xl bg-[#090E0C] border border-amber-400/30 p-3 space-y-2 text-[10px] text-zinc-300 leading-relaxed">
+              <p className="font-bold text-amber-300">
+                180-Day Capital Lock-in &amp; Risk Disclosure
               </p>
+              <p>
+                Card capital remains locked for 180 days from admin activation while 5% monthly
+                per-second growth runs; capital carries risk and return is subject to programme terms.
+              </p>
+              <label className="flex items-center gap-2 pt-1 text-white font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={agreedDisclosure}
+                  onChange={(e) => setAgreedDisclosure(e.target.checked)}
+                  className="accent-[#D4AF37] w-3.5 h-3.5"
+                />
+                <span>I Agree to the 180-day lock-in &amp; risk disclosure</span>
+              </label>
             </div>
 
             <form onSubmit={handleSubmitCardOrder} className="space-y-3">
@@ -1417,8 +1297,8 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
 
               <button
                 type="submit"
-                disabled={cardOrderLoading}
-                className="w-full bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold py-2.5 rounded-xl text-xs active:scale-[0.98] transition disabled:opacity-60"
+                disabled={cardOrderLoading || !agreedDisclosure}
+                className="w-full bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold py-2.5 rounded-xl text-xs active:scale-[0.98] transition disabled:opacity-50"
               >
                 {cardOrderLoading ? 'Submitting Order...' : 'Submit Card Order'}
               </button>
@@ -1427,51 +1307,81 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* PENDING CARD VERIFICATION INFO POPUP */}
-      {pendingInspectItem && (
+      {lockAlertModal && (
         <div
-          onClick={() => setPendingInspectItem(null)}
+          onClick={() => setLockAlertModal(null)}
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-2xl border border-amber-400/40 bg-[#101714] p-5 space-y-3 shadow-2xl"
+            className="w-full max-w-sm rounded-2xl border border-amber-400/40 bg-[#101714] p-5 space-y-3.5 shadow-2xl"
           >
-            <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
-              <div>
-                <span className="text-[9px] font-extrabold uppercase tracking-wider text-amber-300">
-                  Approval Pending
-                </span>
-                <h3 className="text-sm font-extrabold text-white mt-0.5">
-                  {pendingInspectItem.name} Card ({formatINR(pendingInspectItem.capital, 0)})
-                </h3>
-              </div>
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-2.5">
+              <span className="text-xs font-extrabold text-amber-300">
+                {lockAlertModal.cardName} • Lock-in Alert
+              </span>
               <button
                 type="button"
-                onClick={() => setPendingInspectItem(null)}
+                onClick={() => setLockAlertModal(null)}
                 className="w-7 h-7 rounded-full bg-white/[0.07] flex items-center justify-center text-zinc-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <p className="text-xs leading-relaxed text-zinc-300">
-              Your card is currently in <strong className="text-amber-300">Approval Pending</strong>{' '}
-              status. Our admin team is verifying your payment receipt and UTR against bank
-              records—your card will activate within <strong className="text-white">2 to 48 hours</strong>{' '}
-              once verified.
-            </p>
+            <p className="text-xs font-semibold text-white">{lockAlertModal.oneLineInfo}</p>
 
-            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3 text-[11px] font-mono text-zinc-300 space-y-1">
-              <p>Order ID: {pendingInspectItem.orderId || 'N/A'}</p>
-              <p>Submitted UTR: {pendingInspectItem.bankUtr || 'N/A'}</p>
-              <p>Order Total: {formatINR(pendingInspectItem.totalOrderAmount, 0)}</p>
-            </div>
+            <p className="text-[11px] text-[#9AA69D]">
+              {lockAlertModal.supportNote}{' '}
+              <button
+                type="button"
+                onClick={openHelpAndSupport}
+                className="text-[#E5C158] font-bold underline"
+              >
+                Open Help &amp; Support
+              </button>
+            </p>
 
             <button
               type="button"
-              onClick={() => setPendingInspectItem(null)}
+              onClick={() => setLockAlertModal(null)}
               className="w-full py-2.5 rounded-xl bg-white text-black font-extrabold text-xs active:scale-95 transition"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
+
+      {returnResultModal && (
+        <div
+          onClick={() => setReturnResultModal(null)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-emerald-400/40 bg-[#101714] p-5 space-y-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-2.5">
+              <span className="text-xs font-extrabold text-emerald-300">
+                Capital Withdrawal Request Sent
+              </span>
+              <button
+                type="button"
+                onClick={() => setReturnResultModal(null)}
+                className="w-7 h-7 rounded-full bg-white/[0.07] flex items-center justify-center text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-200 leading-relaxed">{returnResultModal.message}</p>
+            <p className="text-[11px] font-mono text-[#E5C158]">
+              Card: {returnResultModal.cardName} ({formatINR(returnResultModal.capital, 0)})
+            </p>
+            <button
+              type="button"
+              onClick={() => setReturnResultModal(null)}
+              className="w-full py-2.5 rounded-xl bg-[#E5C158] text-black font-extrabold text-xs"
             >
               Got It
             </button>
@@ -1479,7 +1389,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* HISTORY MODAL */}
       {isLedgerOpen && (
         <div
           onClick={() => setIsLedgerOpen(false)}
@@ -1552,7 +1461,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* NOTIFICATIONS MODAL */}
       {isNotifOpen && (
         <div
           onClick={() => setIsNotifOpen(false)}
@@ -1563,17 +1471,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
             className="w-full max-w-sm rounded-2xl border border-emerald-400/35 bg-[#101714] p-5 space-y-3 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
-              <div className="flex items-center gap-2">
-                <span className="w-7 h-7 rounded-full bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center text-emerald-300">
-                  <Bell className="w-3.5 h-3.5" />
-                </span>
-                <div>
-                  <h3 className="text-sm font-extrabold text-white">Activity &amp; Updates</h3>
-                  <p className="text-[10px] text-[#9AA69D]">
-                    Card status, verification updates &amp; daily alerts
-                  </p>
-                </div>
-              </div>
+              <h3 className="text-sm font-extrabold text-white">Notifications</h3>
               <button
                 type="button"
                 onClick={() => setIsNotifOpen(false)}
@@ -1582,42 +1480,21 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="space-y-2.5 max-h-80 overflow-y-auto pr-0.5">
-              {notifications.map((n, idx) => {
-                const badgeStyle =
-                  n.tone === 'amber'
-                    ? 'bg-amber-400/15 text-amber-300 border-amber-400/35'
-                    : n.tone === 'emerald'
-                      ? 'bg-emerald-400/15 text-emerald-300 border-emerald-400/35'
-                      : n.tone === 'blue'
-                        ? 'bg-sky-400/15 text-sky-300 border-sky-400/35'
-                        : 'bg-[#D4AF37]/15 text-[#F1D77A] border-[#D4AF37]/35';
-
-                return (
-                  <div
-                    key={n.id || idx}
-                    className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`text-[8px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full border ${badgeStyle}`}
-                      >
-                        {n.category || 'Update'}
-                      </span>
-                      <span className="text-[9px] font-mono text-[#7D8A81]">{n.time || ''}</span>
-                    </div>
-                    <p className="text-xs font-bold text-white leading-snug">{n.title}</p>
-                    <p className="text-[11px] text-[#A6B0AA] leading-relaxed">{n.desc}</p>
-                  </div>
-                );
-              })}
+            <div className="space-y-2.5 max-h-80 overflow-y-auto">
+              {notifications.map((n, idx) => (
+                <div
+                  key={n.id || idx}
+                  className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3 space-y-1"
+                >
+                  <p className="text-xs font-bold text-white">{n.title}</p>
+                  <p className="text-[11px] text-[#A6B0AA]">{n.desc}</p>
+                </div>
+              ))}
             </div>
           </div>
         </div>
       )}
 
-      {/* PROFILE & ACCOUNT MODAL (With Full-Screen Redeem & Profile Editor) */}
       {isProfileOpen && (
         <div
           onClick={() => setIsProfileOpen(false)}
@@ -1644,15 +1521,12 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            {/* Unlocked Balance Summary + Primary Redeem & Support CTA */}
             <div className="rounded-xl border border-emerald-400/30 bg-gradient-to-br from-[#12241B] to-[#0D1411] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-                  Unlocked Withdrawable Balance
+                  Withdrawable Growth &amp; Bonus
                 </span>
-                <span className="text-[10px] font-mono text-[#9AA69D]">
-                  Min ₹100 • 100% Payout
-                </span>
+                <span className="text-[10px] font-mono text-[#9AA69D]">Min ₹100</span>
               </div>
               <p className="text-xl font-black font-mono text-white">
                 {formatINR(withdrawableBalance, 2)}
@@ -1664,7 +1538,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                   setIsProfileOpen(false);
                   handleOpenWithdraw();
                 }}
-                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition shadow-md"
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#F1D77A] via-[#D8B342] to-[#B98513] text-[#17130A] font-extrabold text-xs flex items-center justify-center gap-1.5 active:scale-95 transition"
               >
                 <ArrowUpRight className="w-4 h-4" />
                 <span>Redeem &amp; Support</span>
@@ -1672,45 +1546,28 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            {/* Editable Profile Details Form */}
             <form onSubmit={handleSaveProfile} className="space-y-2">
-              <div>
-                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
-                  Full Name
-                </label>
-                <input
-                  type="text"
-                  value={profileNameInput}
-                  onChange={(e) => setProfileNameInput(e.target.value)}
-                  placeholder="Your full name"
-                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs text-white outline-none"
-                />
-              </div>
-              <div>
-                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
-                  Phone Number
-                </label>
-                <input
-                  type="tel"
-                  value={profilePhoneInput}
-                  onChange={(e) => setProfilePhoneInput(e.target.value)}
-                  placeholder="10-digit mobile number"
-                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                />
-              </div>
-              <div>
-                <label className="text-[10px] font-bold text-[#9AA69D] block mb-1">
-                  Default Payout UPI ID
-                </label>
-                <input
-                  type="text"
-                  value={profileUpiInput}
-                  onChange={(e) => setProfileUpiInput(e.target.value)}
-                  placeholder="e.g. yourname@upi"
-                  className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
-                />
-              </div>
-
+              <input
+                type="text"
+                value={profileNameInput}
+                onChange={(e) => setProfileNameInput(e.target.value)}
+                placeholder="Full Name"
+                className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs text-white outline-none"
+              />
+              <input
+                type="tel"
+                value={profilePhoneInput}
+                onChange={(e) => setProfilePhoneInput(e.target.value)}
+                placeholder="10-digit mobile number"
+                className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
+              />
+              <input
+                type="text"
+                value={profileUpiInput}
+                onChange={(e) => setProfileUpiInput(e.target.value)}
+                placeholder="Default Payout UPI ID (e.g. name@upi)"
+                className="w-full bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs font-mono text-white outline-none"
+              />
               <button
                 type="submit"
                 disabled={profileSaving}
@@ -1734,7 +1591,6 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
         </div>
       )}
 
-      {/* RULES & POLICIES MODAL */}
       {isRulesOpen && (
         <div
           onClick={() => setIsRulesOpen(false)}
@@ -1750,7 +1606,7 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
                   <ShieldCheck className="w-3 h-3" /> VYOM Rules
                 </span>
                 <h3 className="mt-1 text-sm font-extrabold text-white">
-                  Capital &amp; Account Rules
+                  180-Day Lock-in &amp; 5% Monthly Growth
                 </h3>
               </div>
               <button
@@ -1762,87 +1618,19 @@ export default function HomePage({ authContext, onOpenDeposit, onOpenWithdraw })
               </button>
             </div>
 
-            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5">
-              <h4 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wider">
-                1. Capital Cards (No Limit)
-              </h4>
-              <p className="text-[11px] text-zinc-300">
-                Choose from 5 Capital Cards: <strong>Starter (₹2,000)</strong>,{' '}
-                <strong>Growth (₹5,000)</strong>, <strong>Elite (₹10,000)</strong>,{' '}
-                <strong>Prime (₹50,000)</strong>, and <strong>Signature (₹1,00,000)</strong>. You
-                can buy as many cards as you want on your account.
+            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5 text-[11px] text-zinc-300">
+              <p>
+                • Cards: Starter (₹2,000), Growth (₹5,000), Elite (₹10,000), Prime (₹50,000),
+                Signature (₹1,00,000).
               </p>
-            </div>
-
-            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-1.5">
-              <h4 className="text-xs font-extrabold text-emerald-300 uppercase tracking-wider">
-                2. 30-Day Lock-in Period &amp; 100% Full Payout
-              </h4>
-              <p className="text-[11px] text-zinc-300">
-                Every Capital Card has a <strong>30-day lock-in period</strong>. Your profit unlocks
-                for withdrawal after 30 days with <strong>100% full payout</strong> (zero deductions).
+              <p>
+                • Every card gives 5% monthly per-second growth from activation and has a 180-day
+                capital lock-in.
               </p>
-            </div>
-
-            <div className="rounded-xl bg-[#090E0C] border border-white/[0.08] p-3.5 space-y-2.5">
-              <div className="flex gap-1.5">
-                {[
-                  { id: 'terms', label: 'Terms' },
-                  { id: 'privacy', label: 'Privacy' },
-                  { id: 'risk', label: 'Risk Policy' },
-                ].map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setPolicyTab(t.id)}
-                    className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition ${
-                      policyTab === t.id
-                        ? 'bg-[#D4AF37] text-[#17130A]'
-                        : 'bg-white/[0.05] text-zinc-400'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="text-[11px] leading-relaxed text-zinc-300 space-y-1.5">
-                {policyTab === 'terms' && (
-                  <>
-                    <p>
-                      • One account per email address. You can buy as many Capital Cards as you
-                      want.
-                    </p>
-                    <p>
-                      • Minimum withdrawal is <strong>₹100</strong>. Approved payouts process within{' '}
-                      <strong>2 to 72 hours</strong>.
-                    </p>
-                  </>
-                )}
-                {policyTab === 'privacy' && (
-                  <>
-                    <p>
-                      • Your name, email, referral code, and linked UPI ID are stored securely to
-                      run your account and process payouts.
-                    </p>
-                    <p>
-                      • Protected by Firebase Authentication and Firestore access rules.
-                    </p>
-                  </>
-                )}
-                {policyTab === 'risk' && (
-                  <>
-                    <p>
-                      • Monthly percentages are estimates, not guaranteed returns. Capital carries
-                      risk.
-                    </p>
-                    <p className="flex items-center gap-1.5 text-emerald-300 font-semibold">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>All payouts are checked before release.</span>
-                    </p>
-                  </>
-                )}
-              </div>
+              <p>
+                • Growth &amp; approved referral bonus (₹200 L1 / ₹50 L2) can be withdrawn (min
+                ₹100).
+              </p>
             </div>
           </div>
         </div>

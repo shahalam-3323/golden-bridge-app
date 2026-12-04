@@ -1,810 +1,553 @@
-import React, { useState, useEffect } from 'react';
-import { auth, db } from './firebase';
-import { signOut } from 'firebase/auth';
-import { collection, getDocs, updateDoc, doc, query, where } from 'firebase/firestore';
+import React, { useEffect, useState, useCallback } from 'react';
 import {
-  ShieldCheck,
-  LogOut,
-  CreditCard,
-  ArrowUpRight,
-  Users,
-  LifeBuoy,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  RefreshCw,
-} from 'lucide-react';
-
-const fmt = (n) =>
-  Number(n || 0).toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  collection,
+  getDocs,
+  updateDoc,
+  doc,
+  runTransaction,
+  serverTimestamp,
+  Timestamp,
+} from 'firebase/firestore';
+import { signOut } from 'firebase/auth';
+import { auth, db } from './firebase';
+import { useAuth } from './context/AuthContext';
 
 export default function AdminPanel() {
+  const { approveCardOrder, LOCK_IN_DAYS, MONTHLY_RATE } = useAuth();
+
   const [users, setUsers] = useState([]);
-  const [activeTab, setActiveTab] = useState('orders');
-  const [selectedRequest, setSelectedRequest] = useState(null);
-  const [bankUtr, setBankUtr] = useState('');
-  const [replyDrafts, setReplyDrafts] = useState({});
-  const [actionLoading, setActionLoading] = useState(false);
-  const [actionError, setActionError] = useState('');
+  const [loadingUsers, setLoadingUsers] = useState(true);
+  const [busyKey, setBusyKey] = useState('');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const fetchUsers = useCallback(async () => {
+    setLoadingUsers(true);
+    setErrorMsg('');
+    try {
+      const snap = await getDocs(collection(db, 'users'));
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...d.data(),
+      }));
+      setUsers(list);
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to load users.');
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, []);
 
   useEffect(() => {
     fetchUsers();
-  }, []);
+  }, [fetchUsers]);
 
-  const fetchUsers = async () => {
-    try {
-      const uSnap = await getDocs(collection(db, 'users'));
-      setUsers(uSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
-    } catch (err) {
-      setActionError(err?.message || 'Failed to load users from Firestore.');
-    }
-  };
-
-  const allCardOrders = users
-    .filter((u) => u.role !== 'admin')
-    .flatMap((u) =>
-      (u.pendingPurchases || []).map((p, idx) => ({
-        ...p,
-        userId: u.id,
-        userEmail: u.email,
-        userFullName: u.fullName,
-        userPhone: u.phone,
-        activeCards: u.activeCards || [],
-        cardActivatedAt: u.cardActivatedAt || {},
-        referredBy: u.referredBy,
-        idxInUserArray: idx,
-      }))
-    )
-    .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
-
-  const pendingOrders = allCardOrders.filter((o) => o.status === 'pending');
-
-  const allRedeemRequests = users
-    .filter((u) => u.role !== 'admin')
-    .flatMap((u) =>
-      (u.pendingRedeems || []).map((r, idx) => ({
-        ...r,
-        userId: u.id,
-        userEmail: u.email,
-        userFullName: u.fullName,
-        userPhone: u.phone,
-        userUpiId: u.upiId,
-        idxInUserArray: idx,
-      }))
-    )
-    .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
-
-  const pendingRedeems = allRedeemRequests.filter((r) => r.status === 'pending');
-
-  const allSupportTickets = users
-    .filter((u) => u.role !== 'admin')
-    .flatMap((u) =>
-      (u.supportTickets || []).map((t, idx) => ({
-        ...t,
-        userId: u.id,
-        userEmail: u.email,
-        userFullName: u.fullName,
-        userPhone: u.phone,
-        idxInUserArray: idx,
-      }))
-    )
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-
-  const openTickets = allSupportTickets.filter((t) => t.status === 'open');
-
-  const handleApproveOrder = async (order) => {
-    setActionLoading(true);
-    setActionError('');
+  // Single transactional approval path (BUG-06)
+  const handleApproveOrder = async (targetUser, order) => {
+    const actionKey = `approve_${targetUser.id}_${order.orderId}`;
+    if (busyKey) return;
+    setBusyKey(actionKey);
+    setStatusMsg('');
+    setErrorMsg('');
 
     try {
-      const user = users.find((u) => u.id === order.userId);
-      if (!user) return;
-
-      const activeList = Array.isArray(user.activeCards) ? user.activeCards : [];
-      const now = new Date().toISOString();
-      const updatedPurchases = (user.pendingPurchases || []).map((p, idx) =>
-        idx === order.idxInUserArray
-          ? {
-              ...p,
-              status: 'approved',
-              lockInDays: Number(p.lockInDays) || 30,
-              reviewedAt: now,
-            }
-          : p
-      );
-
-      const shouldRewardReferral = !user.referralRewarded && Boolean(user.referredBy);
-      const newCardIds = Array.isArray(order.items) && order.items.length > 0
-        ? order.items.flatMap((item) => Array(Number(item.qty) || 1).fill(item.cardId))
-        : [order.cardId];
-
-      const updatedCards = [...activeList, ...newCardIds];
-      const updatedTimestamps = { ...(user.cardActivatedAt || {}) };
-      newCardIds.forEach((cid) => {
-        updatedTimestamps[cid] = now;
-      });
-
-      const logEntry = {
-        type: `Card Activated: ${order.cardName}`,
-        detail: `Verified payment of ₹${fmt(order.amount)} (UTR: ${order.bankUtr}). Lock-in period: ${
-          Number(order.lockInDays) || 30
-        } days.`,
-        amount: order.amount,
-        refId: order.orderId,
-        status: 'Approved',
-        date: now,
-      };
-
-      await updateDoc(doc(db, 'users', order.userId), {
-        activeCards: updatedCards,
-        cardActivatedAt: updatedTimestamps,
-        referralRewarded: shouldRewardReferral || Boolean(user.referralRewarded),
-        pendingPurchases: updatedPurchases,
-        history: [logEntry, ...(user.history || [])],
-      });
-
-      if (shouldRewardReferral) {
-        try {
-          const usersRef = collection(db, 'users');
-          const q1 = query(usersRef, where('referralCode', '==', user.referredBy.trim()));
-          const snap1 = await getDocs(q1);
-          if (!snap1.empty) {
-            const pDoc = snap1.docs[0];
-            const pData = pDoc.data();
-            await updateDoc(doc(db, 'users', pDoc.id), {
-              availableFund: Number(pData.availableFund || 0) + 200,
-              referralEarnings: Number(pData.referralEarnings || 0) + 200,
-              referralCount: Number(pData.referralCount || 0) + 1,
-              history: [
-                {
-                  type: 'Level-1 Direct Referral Bonus',
-                  detail: `Earned ₹200 from ${user.fullName || 'Member'} card activation.`,
-                  amount: 200,
-                  date: now,
-                },
-                ...(pData.history || []),
-              ],
-            });
-
-            if (pData.referredBy) {
-              const q2 = query(usersRef, where('referralCode', '==', pData.referredBy.trim()));
-              const snap2 = await getDocs(q2);
-              if (!snap2.empty) {
-                const gpDoc = snap2.docs[0];
-                const gpData = gpDoc.data();
-                await updateDoc(doc(db, 'users', gpDoc.id), {
-                  availableFund: Number(gpData.availableFund || 0) + 100,
-                  referralEarnings: Number(gpData.referralEarnings || 0) + 100,
-                  secondaryCount: Number(gpData.secondaryCount || 0) + 1,
-                  history: [
-                    {
-                      type: 'Level-2 Secondary Referral Bonus',
-                      detail: `Earned ₹100 secondary bonus from ${user.fullName || 'Member'}.`,
-                      amount: 100,
-                      date: now,
-                    },
-                    ...(gpData.history || []),
-                  ],
-                });
-              }
-            }
-          }
-        } catch (multiErr) {
-          console.error('Multi-tier trigger error:', multiErr);
-        }
+      const res = await approveCardOrder(targetUser.id, order.orderId);
+      if (res?.error) {
+        setErrorMsg(res.error);
+      } else {
+        setStatusMsg(
+          res?.partialSync
+            ? `Order ${order.orderId} committed; syncing...`
+            : `Approved ${order.cardName} (${order.orderId}) with ${LOCK_IN_DAYS || 180}d lock-in & ${(
+                (MONTHLY_RATE || 0.05) * 100
+              ).toFixed(0)}% rate.`
+        );
+        await fetchUsers();
       }
-
-      await fetchUsers();
     } catch (err) {
-      setActionError(err?.message || 'Failed to approve order.');
+      setErrorMsg(err?.message || 'Order approval failed.');
     } finally {
-      setActionLoading(false);
+      setBusyKey('');
     }
   };
 
-  const handleRejectOrder = async (order) => {
-    setActionLoading(true);
-    setActionError('');
+  // Transactional order rejection
+  const handleRejectOrder = async (targetUser, order) => {
+    const actionKey = `reject_${targetUser.id}_${order.orderId}`;
+    if (busyKey) return;
+    setBusyKey(actionKey);
+    setStatusMsg('');
+    setErrorMsg('');
 
     try {
-      const user = users.find((u) => u.id === order.userId);
-      if (!user) return;
+      const userRef = doc(db, 'users', targetUser.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) throw new Error('User not found.');
+        const data = snap.data();
+        const purchases = Array.isArray(data.pendingPurchases) ? [...data.pendingPurchases] : [];
+        const idx = purchases.findIndex((p) => p?.orderId === order.orderId);
+        if (idx === -1) throw new Error('Order not found.');
+        if (purchases[idx].status !== 'pending') {
+          throw new Error(`Order is already ${purchases[idx].status}.`);
+        }
 
-      const now = new Date().toISOString();
-      const updatedPurchases = (user.pendingPurchases || []).map((p, idx) =>
-        idx === order.idxInUserArray ? { ...p, status: 'rejected', reviewedAt: now } : p
-      );
+        const nowTs = Timestamp.now();
+        purchases[idx] = {
+          ...purchases[idx],
+          status: 'rejected',
+          reviewedAt: nowTs,
+        };
 
-      const logEntry = {
-        type: 'Card Order Rejected',
-        detail: `Payment for ${order.cardName} (UTR: ${order.bankUtr}) could not be verified in bank records.`,
-        amount: 0,
-        refId: order.orderId,
-        status: 'Rejected',
-        date: now,
-      };
-
-      await updateDoc(doc(db, 'users', order.userId), {
-        pendingPurchases: updatedPurchases,
-        history: [logEntry, ...(user.history || [])],
+        const history = Array.isArray(data.history) ? data.history : [];
+        tx.update(userRef, {
+          pendingPurchases: purchases,
+          history: [
+            {
+              refId: order.orderId,
+              type: 'Card Order Rejected',
+              detail: `${order.cardName} (${order.amount}) • UTR ${order.bankUtr || 'N/A'}`,
+              amount: Number(order.amount) || 0,
+              status: 'Rejected',
+              date: nowTs.toDate().toISOString(),
+            },
+            ...history,
+          ].slice(0, 100),
+          updatedAt: serverTimestamp(),
+        });
       });
 
+      setStatusMsg(`Rejected order ${order.orderId}.`);
       await fetchUsers();
     } catch (err) {
-      setActionError(err?.message || 'Failed to reject order.');
+      setErrorMsg(err?.message || 'Failed to reject order.');
     } finally {
-      setActionLoading(false);
+      setBusyKey('');
     }
   };
 
-  const handleApproveRedeem = async (request) => {
-    if (!bankUtr.trim() || bankUtr.trim().length < 6) {
-      setActionError('Please enter a valid Bank UTR / Transaction Reference Number (min 6 chars).');
-      return;
-    }
-
-    setActionLoading(true);
-    setActionError('');
+  // Approve 180-day matured capital return request & stop per-second growth via capitalReturned: true (BUG-05)
+  const handleApproveCapitalReturn = async (targetUser, order) => {
+    const actionKey = `ret_${targetUser.id}_${order.orderId}`;
+    if (busyKey) return;
+    setBusyKey(actionKey);
+    setStatusMsg('');
+    setErrorMsg('');
 
     try {
-      const user = users.find((u) => u.id === request.userId);
-      if (!user) return;
+      const userRef = doc(db, 'users', targetUser.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) throw new Error('User not found.');
+        const data = snap.data();
+        const purchases = Array.isArray(data.pendingPurchases) ? [...data.pendingPurchases] : [];
+        const idx = purchases.findIndex((p) => p?.orderId === order.orderId);
+        if (idx === -1) throw new Error('Order not found.');
 
-      const now = new Date().toISOString();
-      const payoutAmount = Number(request.amount ?? request.netPayout ?? request.grossAmount ?? 0);
-      const updatedRedeems = (user.pendingRedeems || []).map((r, idx) =>
-        idx === request.idxInUserArray
-          ? { ...r, status: 'approved', bankUtr: bankUtr.trim(), reviewedAt: now }
-          : r
-      );
+        const targetOrder = purchases[idx];
+        if (!targetOrder.returnRequested) {
+          throw new Error('Capital return was not requested by user.');
+        }
+        if (targetOrder.capitalReturned) {
+          throw new Error('Capital return already completed.');
+        }
 
-      const historyEntry = {
-        type: 'Withdrawal Settled',
-        detail: `Full Payout of ₹${fmt(payoutAmount)} transferred to ${
-          request.destinationUpi || request.userUpiId
-        }. Bank UTR: ${bankUtr.trim()}`,
-        amount: -payoutAmount,
-        refId: request.id,
-        bankUtr: bankUtr.trim(),
-        status: 'Settled',
-        date: now,
-      };
+        const nowTs = Timestamp.now();
+        const principal = Number(targetOrder.amount) || 0;
 
-      await updateDoc(doc(db, 'users', request.userId), {
-        pendingRedeems: updatedRedeems,
-        history: [historyEntry, ...(user.history || [])],
+        purchases[idx] = {
+          ...targetOrder,
+          returnRequested: false,
+          capitalReturned: true,
+          capitalReturnedAt: nowTs,
+        };
+
+        const history = Array.isArray(data.history) ? data.history : [];
+        tx.update(userRef, {
+          pendingPurchases: purchases,
+          availableFund: Number(((Number(data.availableFund) || 0) + principal).toFixed(2)),
+          history: [
+            {
+              refId: targetOrder.returnRequestId || order.orderId,
+              type: 'Capital Returned',
+              detail: `${targetOrder.cardName} principal credited to wallet after ${
+                targetOrder.lockInDays || 180
+              }-day lock-in`,
+              amount: principal,
+              status: 'Completed',
+              date: nowTs.toDate().toISOString(),
+            },
+            ...history,
+          ].slice(0, 100),
+          updatedAt: serverTimestamp(),
+        });
       });
 
-      setSelectedRequest(null);
-      setBankUtr('');
+      setStatusMsg(`Completed capital return for ${order.cardName} (${order.orderId}).`);
       await fetchUsers();
     } catch (err) {
-      setActionError(err?.message || 'Failed to approve redemption.');
+      setErrorMsg(err?.message || 'Failed to complete capital return.');
     } finally {
-      setActionLoading(false);
+      setBusyKey('');
     }
   };
 
-  const handleResolveTicket = async (ticket) => {
-    const replyText = (replyDrafts[ticket.ticketId] || '').trim();
-    if (!replyText) {
-      setActionError('Please write a short reply before resolving the ticket.');
-      return;
-    }
-
-    setActionLoading(true);
-    setActionError('');
+  // Mark pending withdrawal request as paid
+  const handleMarkWithdrawalPaid = async (targetUser, reqItem) => {
+    const reqId = reqItem.requestId;
+    const actionKey = `wdr_${targetUser.id}_${reqId}`;
+    if (busyKey) return;
+    setBusyKey(actionKey);
+    setStatusMsg('');
+    setErrorMsg('');
 
     try {
-      const user = users.find((u) => u.id === ticket.userId);
-      if (!user) return;
+      const userRef = doc(db, 'users', targetUser.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) throw new Error('User not found.');
+        const data = snap.data();
 
-      const now = new Date().toISOString();
-      const updatedTickets = (user.supportTickets || []).map((t, idx) =>
-        idx === ticket.idxInUserArray
-          ? { ...t, status: 'resolved', adminReply: replyText, resolvedAt: now }
+        const redeems = Array.isArray(data.pendingRedeems) ? [...data.pendingRedeems] : [];
+        const idx = redeems.findIndex((r) => r?.requestId === reqId);
+        if (idx === -1) throw new Error('Withdrawal request not found.');
+        if (redeems[idx].status !== 'pending') {
+          throw new Error(`Request is already ${redeems[idx].status}.`);
+        }
+
+        const payoutAmount = Number(redeems[idx].amount ?? redeems[idx].grossAmount) || 0;
+        const nowIso = new Date().toISOString();
+
+        redeems[idx] = {
+          ...redeems[idx],
+          status: 'paid',
+          paidAt: nowIso,
+        };
+
+        const currentRedeemed = Number(data.redeemedGross) || 0;
+        const history = Array.isArray(data.history) ? data.history : [];
+
+        tx.update(userRef, {
+          pendingRedeems: redeems,
+          redeemedGross: Number((currentRedeemed + payoutAmount).toFixed(2)),
+          history: [
+            {
+              refId: reqId,
+              type: 'Withdrawal Paid',
+              detail: `Settled to ${redeems[idx].destination}`,
+              amount: -payoutAmount,
+              status: 'Paid',
+              date: nowIso,
+            },
+            ...history,
+          ].slice(0, 100),
+          updatedAt: serverTimestamp(),
+        });
+      });
+
+      setStatusMsg(`Marked withdrawal ${reqId} as paid.`);
+      await fetchUsers();
+    } catch (err) {
+      setErrorMsg(err?.message || 'Failed to settle withdrawal.');
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const handleReplyTicket = async (targetUser, ticketId, replyText) => {
+    const cleanReply = String(replyText || '').trim();
+    if (!cleanReply) return;
+    const actionKey = `tkt_${targetUser.id}_${ticketId}`;
+    if (busyKey) return;
+    setBusyKey(actionKey);
+    setErrorMsg('');
+    setStatusMsg('');
+
+    try {
+      const tickets = Array.isArray(targetUser.supportTickets) ? [...targetUser.supportTickets] : [];
+      const updatedTickets = tickets.map((t) =>
+        t?.ticketId === ticketId
+          ? { ...t, adminReply: cleanReply, status: 'resolved', repliedAt: new Date().toISOString() }
           : t
       );
 
-      await updateDoc(doc(db, 'users', ticket.userId), {
+      await updateDoc(doc(db, 'users', targetUser.id), {
         supportTickets: updatedTickets,
+        updatedAt: serverTimestamp(),
       });
-
-      setReplyDrafts((prev) => ({ ...prev, [ticket.ticketId]: '' }));
+      setStatusMsg(`Replied to ticket ${ticketId}.`);
       await fetchUsers();
     } catch (err) {
-      setActionError(err?.message || 'Failed to resolve ticket.');
+      setErrorMsg(err?.message || 'Failed to send reply.');
     } finally {
-      setActionLoading(false);
+      setBusyKey('');
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-    } catch (err) {
-      setActionError(err?.message || 'Failed to log out.');
-    }
+  const handleAdminLogout = async () => {
+    await signOut(auth);
   };
 
-  const nonAdminUsers = users.filter((u) => u.role !== 'admin');
+  const pendingOrders = [];
+  const capitalReturnRequests = [];
+  const pendingWithdrawals = [];
+  const openTickets = [];
+
+  for (const u of users) {
+    const purchases = Array.isArray(u.pendingPurchases) ? u.pendingPurchases : [];
+    for (const ord of purchases) {
+      if (!ord) continue;
+      if (ord.status === 'pending') {
+        pendingOrders.push({ user: u, order: ord });
+      }
+      if (ord.returnRequested && !ord.capitalReturned) {
+        capitalReturnRequests.push({ user: u, order: ord });
+      }
+    }
+
+    const redeems = Array.isArray(u.pendingRedeems) ? u.pendingRedeems : [];
+    for (const r of redeems) {
+      if (r && r.status === 'pending') {
+        pendingWithdrawals.push({ user: u, req: r });
+      }
+    }
+
+    const tickets = Array.isArray(u.supportTickets) ? u.supportTickets : [];
+    for (const t of tickets) {
+      if (t && t.status === 'open') {
+        openTickets.push({ user: u, ticket: t });
+      }
+    }
+  }
 
   return (
-    <div className="min-h-screen bg-[#090D0C] text-[#E8EEEA] px-4 py-6 sm:px-6 font-sans antialiased">
-      <div className="max-w-4xl mx-auto space-y-5">
-        {/* Top Brand & Audit Header */}
-        <header className="flex items-center justify-between gap-3 bg-[#101714] border border-white/[0.08] rounded-2xl p-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl border border-[#D4AF37]/50 bg-gradient-to-br from-[#F6D978] via-[#C99A22] to-[#76520C] flex items-center justify-center text-[#111711] shrink-0">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-white">
-                VYOM <span className="text-[#E5C158]">Audit Console</span>
-              </h1>
-              <p className="text-[11px] text-[#9AA69D]">
-                Card Activations • Full 100% Payout Settlements • Member Support
-              </p>
-            </div>
+    <div className="min-h-screen bg-[#090D0C] text-white p-4 md:p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
+          <div>
+            <h1 className="text-xl font-black text-[#F1D77A]">VYOM Admin Console</h1>
+            <p className="text-xs text-zinc-400">
+              Users: {users.length} • Pending Orders: {pendingOrders.length} • Capital Returns:{' '}
+              {capitalReturnRequests.length} • Pending Payouts: {pendingWithdrawals.length}
+            </p>
           </div>
-
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={fetchUsers}
-              aria-label="Refresh data"
-              className="p-2.5 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[#C6CFC8] hover:text-white hover:border-[#D4AF37]/40 transition"
+              disabled={loadingUsers || Boolean(busyKey)}
+              className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold disabled:opacity-50"
             >
-              <RefreshCw className="w-4 h-4" />
+              {loadingUsers ? 'Refreshing...' : 'Refresh'}
             </button>
             <button
               type="button"
-              onClick={handleLogout}
-              className="flex items-center gap-1.5 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-bold px-3.5 py-2.5 rounded-xl hover:bg-rose-500/20 transition"
+              onClick={handleAdminLogout}
+              className="px-3.5 py-2 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Logout</span>
+              Sign Out
             </button>
-          </div>
-        </header>
-
-        {/* Quick Summary Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <div className="bg-[#101714] border border-white/[0.08] rounded-2xl p-3.5">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9AA69D]">
-              Pending Orders
-            </p>
-            <p className="text-xl font-extrabold font-mono text-[#E5C158] mt-1">
-              {pendingOrders.length}
-            </p>
-          </div>
-          <div className="bg-[#101714] border border-white/[0.08] rounded-2xl p-3.5">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9AA69D]">
-              Pending Redeems
-            </p>
-            <p className="text-xl font-extrabold font-mono text-emerald-400 mt-1">
-              {pendingRedeems.length}
-            </p>
-          </div>
-          <div className="bg-[#101714] border border-white/[0.08] rounded-2xl p-3.5">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9AA69D]">
-              Open Tickets
-            </p>
-            <p className="text-xl font-extrabold font-mono text-amber-300 mt-1">
-              {openTickets.length}
-            </p>
-          </div>
-          <div className="bg-[#101714] border border-white/[0.08] rounded-2xl p-3.5">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-[#9AA69D]">
-              Total Members
-            </p>
-            <p className="text-xl font-extrabold font-mono text-white mt-1">
-              {nonAdminUsers.length}
-            </p>
           </div>
         </div>
 
-        {actionError && !selectedRequest && (
-          <div className="bg-rose-500/10 border border-rose-500/35 text-rose-300 text-xs p-3.5 rounded-xl flex items-center justify-between">
-            <span>{actionError}</span>
-            <button
-              type="button"
-              onClick={() => setActionError('')}
-              className="text-rose-200 font-bold ml-3"
-            >
-              ✕
-            </button>
+        {statusMsg && (
+          <div className="rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-300">
+            {statusMsg}
           </div>
         )}
 
-        {/* Navigation Tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-[#101714] p-1.5 rounded-2xl border border-white/[0.08]">
-          <button
-            type="button"
-            onClick={() => setActiveTab('orders')}
-            className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'orders'
-                ? 'bg-gradient-to-r from-[#F1D77A] to-[#D8B342] text-[#17130A]'
-                : 'text-[#A6B0AA] hover:text-white'
-            }`}
-          >
-            <CreditCard className="w-3.5 h-3.5" />
-            <span>Orders ({pendingOrders.length})</span>
-          </button>
+        {errorMsg && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs font-bold text-rose-300">
+            {errorMsg}
+          </div>
+        )}
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('redeems')}
-            className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'redeems'
-                ? 'bg-gradient-to-r from-[#F1D77A] to-[#D8B342] text-[#17130A]'
-                : 'text-[#A6B0AA] hover:text-white'
-            }`}
-          >
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>Redeems ({pendingRedeems.length})</span>
-          </button>
+        {loadingUsers && users.length === 0 ? (
+          <div className="rounded-2xl border border-white/10 bg-[#101714] p-8 text-center text-xs text-zinc-400">
+            Loading user records from Firestore...
+          </div>
+        ) : (
+          <>
+            {/* 1. PENDING CARD ORDERS */}
+            <section className="rounded-2xl border border-white/10 bg-[#101714] p-4 space-y-3">
+              <h2 className="text-sm font-extrabold text-white">
+                Pending Card Orders ({pendingOrders.length})
+              </h2>
+              {pendingOrders.length === 0 ? (
+                <p className="text-xs text-zinc-400">No pending card orders.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {pendingOrders.map(({ user: u, order }) => {
+                    const approveKey = `approve_${u.id}_${order.orderId}`;
+                    const rejectKey = `reject_${u.id}_${order.orderId}`;
+                    return (
+                      <div
+                        key={`${u.id}_${order.orderId}`}
+                        className="rounded-xl bg-[#090E0C] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="space-y-0.5 text-xs">
+                          <p className="font-bold text-white">
+                            {u.fullName || u.email || u.id} — {order.cardName} (₹
+                            {Number(order.amount || 0).toLocaleString('en-IN')})
+                          </p>
+                          <p className="text-[11px] font-mono text-zinc-400">
+                            Order: {order.orderId} • UTR: {order.bankUtr || 'N/A'} • Ref:{' '}
+                            {u.referredBy || 'None'}
+                          </p>
+                        </div>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('support')}
-            className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'support'
-                ? 'bg-gradient-to-r from-[#F1D77A] to-[#D8B342] text-[#17130A]'
-                : 'text-[#A6B0AA] hover:text-white'
-            }`}
-          >
-            <LifeBuoy className="w-3.5 h-3.5" />
-            <span>Support ({openTickets.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('users')}
-            className={`py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition ${
-              activeTab === 'users'
-                ? 'bg-gradient-to-r from-[#F1D77A] to-[#D8B342] text-[#17130A]'
-                : 'text-[#A6B0AA] hover:text-white'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5" />
-            <span>Members ({nonAdminUsers.length})</span>
-          </button>
-        </div>
-
-        {/* TAB 1: CARD ORDERS */}
-        {activeTab === 'orders' && (
-          <div className="space-y-3">
-            {pendingOrders.length === 0 ? (
-              <div className="bg-[#101714] rounded-2xl p-10 text-center border border-white/[0.08]">
-                <p className="text-sm font-semibold text-[#9AA69D]">
-                  No pending card purchase orders right now.
-                </p>
-              </div>
-            ) : (
-              pendingOrders.map((order) => (
-                <div
-                  key={order.orderId}
-                  className="bg-[#101714] border border-white/[0.08] rounded-2xl p-4 flex flex-col sm:flex-row justify-between sm:items-center gap-4"
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="text-sm font-extrabold text-white">
-                        {order.userFullName || 'VYOM Member'}
-                      </p>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white/[0.05] text-[#E5C158]">
-                        #{order.orderId}
-                      </span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
-                        {Number(order.lockInDays) || 30}d Lock-in
-                      </span>
-                    </div>
-
-                    <p className="text-xs text-[#9AA69D]">
-                      {order.userEmail} {order.userPhone ? `• +91 ${order.userPhone}` : ''}
-                    </p>
-
-                    <p className="text-sm font-extrabold text-[#E5C158] font-mono">
-                      {order.cardName} • ₹{fmt(order.amount)}
-                    </p>
-
-                    <div className="bg-[#090E0C] border border-white/[0.08] px-3 py-2 rounded-xl inline-block">
-                      <span className="text-[10px] text-[#9AA69D] block">Submitted Bank UTR</span>
-                      <span className="text-xs font-extrabold font-mono text-emerald-400 tracking-wider">
-                        {order.bankUtr}
-                      </span>
-                    </div>
-
-                    <p className="text-[10px] text-[#7D8A81]">
-                      Submitted: {new Date(order.requestedAt).toLocaleString('en-IN')}
-                    </p>
-                  </div>
-
-                  <div className="flex sm:flex-col gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => handleApproveOrder(order)}
-                      disabled={actionLoading}
-                      className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#07150E] font-extrabold px-4 py-2.5 rounded-xl text-xs flex items-center justify-center gap-1.5 transition"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{actionLoading ? 'Activating...' : 'Approve & Activate'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRejectOrder(order)}
-                      disabled={actionLoading}
-                      className="flex-1 bg-rose-500/15 border border-rose-500/35 hover:bg-rose-500/25 text-rose-300 font-bold px-4 py-2 rounded-xl text-xs flex items-center justify-center gap-1.5 transition"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => handleApproveOrder(u, order)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-400 text-black font-extrabold text-xs disabled:opacity-50"
+                          >
+                            {busyKey === approveKey ? 'Approving...' : 'Approve'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => handleRejectOrder(u, order)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 font-bold text-xs disabled:opacity-50"
+                          >
+                            {busyKey === rejectKey ? 'Rejecting...' : 'Reject'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              ))
-            )}
-          </div>
-        )}
+              )}
+            </section>
 
-        {/* TAB 2: PENDING REDEMPTIONS (100% FULL PAYOUT) */}
-        {activeTab === 'redeems' && (
-          <div className="space-y-3">
-            {pendingRedeems.length === 0 ? (
-              <div className="bg-[#101714] rounded-2xl p-10 text-center border border-white/[0.08]">
-                <p className="text-sm font-semibold text-[#9AA69D]">
-                  No pending withdrawal requests right now.
-                </p>
-              </div>
-            ) : (
-              pendingRedeems.map((req) => {
-                const fullPayout = Number(req.amount ?? req.netPayout ?? req.grossAmount ?? 0);
-                return (
-                  <div
-                    key={req.id}
-                    className="bg-[#101714] border border-white/[0.08] rounded-2xl p-4 flex flex-col sm:flex-row justify-between sm:items-center gap-4"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm font-extrabold text-white">
-                          {req.userFullName || 'VYOM Member'}
-                        </p>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white/[0.05] text-[#E5C158]">
-                          #{req.id}
+            {/* 2. 180-DAY MATURED CAPITAL RETURN REQUESTS */}
+            <section className="rounded-2xl border border-white/10 bg-[#101714] p-4 space-y-3">
+              <h2 className="text-sm font-extrabold text-white">
+                Matured Capital Return Requests ({capitalReturnRequests.length})
+              </h2>
+              {capitalReturnRequests.length === 0 ? (
+                <p className="text-xs text-zinc-400">No pending capital return requests.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {capitalReturnRequests.map(({ user: u, order }) => {
+                    const retKey = `ret_${u.id}_${order.orderId}`;
+                    return (
+                      <div
+                        key={`ret_${u.id}_${order.orderId}`}
+                        className="rounded-xl bg-[#090E0C] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="space-y-0.5 text-xs">
+                          <p className="font-bold text-white">
+                            {u.fullName || u.email || u.id} — {order.cardName} Principal: ₹
+                            {Number(order.amount || 0).toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[11px] font-mono text-zinc-400">
+                            Order: {order.orderId} • Payout UPI:{' '}
+                            {order.returnPayoutUpi || u.upiId || 'Not set'}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() => handleApproveCapitalReturn(u, order)}
+                          className="px-3 py-1.5 rounded-lg bg-[#E5C158] text-black font-extrabold text-xs disabled:opacity-50"
+                        >
+                          {busyKey === retKey ? 'Processing...' : 'Complete Return'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 3. PENDING WITHDRAWALS */}
+            <section className="rounded-2xl border border-white/10 bg-[#101714] p-4 space-y-3">
+              <h2 className="text-sm font-extrabold text-white">
+                Pending Payout Requests ({pendingWithdrawals.length})
+              </h2>
+              {pendingWithdrawals.length === 0 ? (
+                <p className="text-xs text-zinc-400">No pending payout requests.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {pendingWithdrawals.map(({ user: u, req }) => {
+                    const wdrKey = `wdr_${u.id}_${req.requestId}`;
+                    return (
+                      <div
+                        key={`${u.id}_${req.requestId}`}
+                        className="rounded-xl bg-[#090E0C] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="space-y-0.5 text-xs">
+                          <p className="font-bold text-white">
+                            {u.fullName || u.email || u.id} — ₹
+                            {Number(req.amount || req.grossAmount || 0).toFixed(2)}
+                          </p>
+                          <p className="text-[11px] font-mono text-zinc-400">
+                            ID: {req.requestId} • {String(req.method || 'upi').toUpperCase()}:{' '}
+                            {req.destination}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() => handleMarkWithdrawalPaid(u, req)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-400 text-black font-extrabold text-xs disabled:opacity-50"
+                        >
+                          {busyKey === wdrKey ? 'Marking Paid...' : 'Mark Paid'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 4. OPEN SUPPORT TICKETS */}
+            <section className="rounded-2xl border border-white/10 bg-[#101714] p-4 space-y-3">
+              <h2 className="text-sm font-extrabold text-white">
+                Open Support Tickets ({openTickets.length})
+              </h2>
+              {openTickets.length === 0 ? (
+                <p className="text-xs text-zinc-400">No open support tickets.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {openTickets.map(({ user: u, ticket }) => (
+                    <div
+                      key={`${u.id}_${ticket.ticketId}`}
+                      className="rounded-xl bg-[#090E0C] border border-white/10 p-3.5 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-white">
+                          [{ticket.ticketId}] {ticket.subject}
                         </span>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-400/15 text-amber-300 border border-amber-400/30">
-                          2–72h Window
+                        <span className="text-[10px] font-mono text-zinc-400">
+                          {u.email || u.id}
                         </span>
                       </div>
-
-                      <p className="text-xs text-[#9AA69D]">{req.userEmail}</p>
-
-                      <p className="text-base font-extrabold text-emerald-400 font-mono">
-                        Full Payout (100%): ₹{fmt(fullPayout)}
-                      </p>
-
-                      <p className="text-xs font-mono text-[#E5C158]">
-                        Destination ({(req.method || 'UPI').toUpperCase()}):{' '}
-                        {req.destinationUpi || req.userUpiId || 'Not Configured'}
-                      </p>
-
-                      <p className="text-[10px] text-[#7D8A81]">
-                        {req.userPhone ? `Phone: +91 ${req.userPhone} • ` : ''}
-                        Requested: {new Date(req.requestedAt).toLocaleString('en-IN')}
-                      </p>
+                      <p className="text-zinc-300">{ticket.message}</p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() =>
+                            handleReplyTicket(
+                              u,
+                              ticket.ticketId,
+                              'Verified by support team. Please check your account status.'
+                            )
+                          }
+                          className="px-3 py-1 rounded-lg bg-[#E5C158] text-black font-bold text-[11px] disabled:opacity-50"
+                        >
+                          Resolve &amp; Reply
+                        </button>
+                      </div>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedRequest(req);
-                        setBankUtr('');
-                        setActionError('');
-                      }}
-                      className="bg-gradient-to-r from-[#F1D77A] to-[#D8B342] text-[#17130A] px-4 py-2.5 rounded-xl text-xs font-extrabold hover:opacity-95 shrink-0"
-                    >
-                      Settle Full Payout
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {/* TAB 3: SUPPORT & COMPLAINTS */}
-        {activeTab === 'support' && (
-          <div className="space-y-3">
-            {allSupportTickets.length === 0 ? (
-              <div className="bg-[#101714] rounded-2xl p-10 text-center border border-white/[0.08]">
-                <p className="text-sm font-semibold text-[#9AA69D]">
-                  No support tickets or complaints submitted yet.
-                </p>
-              </div>
-            ) : (
-              allSupportTickets.map((t) => (
-                <div
-                  key={t.ticketId}
-                  className="bg-[#101714] border border-white/[0.08] rounded-2xl p-4 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-extrabold text-white">
-                        {t.userFullName || 'Member'}
-                      </span>
-                      <span className="text-[10px] font-mono text-[#E5C158]">#{t.ticketId}</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/[0.06] text-[#C6CFC8]">
-                        {t.category}
-                      </span>
-                    </div>
-                    <span
-                      className={`text-[10px] font-extrabold uppercase px-2.5 py-0.5 rounded-full border ${
-                        t.status === 'resolved'
-                          ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                          : 'bg-amber-400/15 text-amber-300 border-amber-400/35'
-                      }`}
-                    >
-                      {t.status}
-                    </span>
-                  </div>
-
-                  <div className="bg-[#090E0C] border border-white/[0.07] rounded-xl p-3 space-y-1">
-                    <p className="text-xs font-bold text-white">{t.subject}</p>
-                    <p className="text-xs text-[#A6B0AA] leading-relaxed">{t.message}</p>
-                    <p className="text-[10px] text-[#7D8A81] pt-1">
-                      {t.userEmail} • {new Date(t.createdAt).toLocaleString('en-IN')}
-                    </p>
-                  </div>
-
-                  {t.status === 'resolved' ? (
-                    <div className="bg-emerald-500/[0.07] border border-emerald-500/25 rounded-xl p-3 text-xs text-emerald-200">
-                      <span className="font-bold text-emerald-300">Admin Reply: </span>
-                      {t.adminReply}
-                    </div>
-                  ) : (
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={replyDrafts[t.ticketId] || ''}
-                        onChange={(e) =>
-                          setReplyDrafts((prev) => ({ ...prev, [t.ticketId]: e.target.value }))
-                        }
-                        placeholder="Write clear resolution message for member..."
-                        className="flex-1 bg-[#090E0C] border border-white/10 focus:border-[#D4AF37] rounded-xl px-3 py-2 text-xs text-white outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleResolveTicket(t)}
-                        disabled={actionLoading}
-                        className="bg-emerald-500 hover:bg-emerald-400 text-[#07150E] font-extrabold px-4 py-2 rounded-xl text-xs shrink-0"
-                      >
-                        Send Reply &amp; Resolve
-                      </button>
-                    </div>
-                  )}
+                  ))}
                 </div>
-              ))
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: REGISTERED MEMBERS */}
-        {activeTab === 'users' && (
-          <div className="space-y-2.5">
-            {nonAdminUsers.map((u) => (
-              <div
-                key={u.id}
-                className="bg-[#101714] border border-white/[0.08] rounded-2xl p-4 flex justify-between items-start gap-3"
-              >
-                <div className="space-y-1">
-                  <p className="text-sm font-extrabold text-white">{u.fullName || 'Member'}</p>
-                  <p className="text-xs text-[#9AA69D]">{u.email}</p>
-                  <p className="text-[11px] text-[#E5C158] font-mono">
-                    Active Cards ({(u.activeCards || []).length}):{' '}
-                    {(u.activeCards || []).join(', ') || 'None'} • UPI: {u.upiId || 'Not Set'}
-                  </p>
-                </div>
-                <span
-                  className={`text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 border ${
-                    u.profileCompleted
-                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                      : 'bg-amber-400/10 text-amber-300 border-amber-400/30'
-                  }`}
-                >
-                  {u.profileCompleted ? 'Verified' : 'Pending Info'}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* SETTLEMENT CONFIRMATION MODAL */}
-        {selectedRequest && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-            <div className="w-full max-w-md bg-[#101714] border border-[#D4AF37]/35 rounded-3xl p-6 text-[#E8EEEA] space-y-4 shadow-2xl">
-              <div className="flex justify-between items-center pb-3 border-b border-white/[0.08]">
-                <h3 className="text-sm font-extrabold text-white">
-                  Full Payout Settlement (100%)
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setSelectedRequest(null)}
-                  className="w-7 h-7 rounded-full bg-white/[0.06] flex items-center justify-center text-[#9AA69D] hover:text-white"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div className="space-y-2.5 text-xs">
-                <p>
-                  Member:{' '}
-                  <strong className="text-white">
-                    {selectedRequest.userFullName || 'VYOM Member'}
-                  </strong>
-                </p>
-                <p>
-                  Destination ({(selectedRequest.method || 'UPI').toUpperCase()}):{' '}
-                  <strong className="text-[#E5C158] font-mono">
-                    {selectedRequest.destinationUpi || selectedRequest.userUpiId}
-                  </strong>
-                </p>
-
-                <div className="bg-[#090E0C] p-3.5 rounded-2xl border border-white/[0.08]">
-                  <p className="text-[#9AA69D] text-[11px]">
-                    Exact Full Amount to Transfer (Zero Deduction):
-                  </p>
-                  <p className="text-2xl font-black text-emerald-400 font-mono mt-1">
-                    ₹
-                    {fmt(
-                      selectedRequest.amount ??
-                        selectedRequest.netPayout ??
-                        selectedRequest.grossAmount
-                    )}
-                  </p>
-                </div>
-
-                <div className="pt-1">
-                  <label className="text-[11px] font-semibold text-[#C6CFC8] block mb-1.5">
-                    Enter Bank UTR / Transaction Reference (min 6 chars)
-                  </label>
-                  <input
-                    type="text"
-                    value={bankUtr}
-                    onChange={(e) => setBankUtr(e.target.value)}
-                    placeholder="e.g. 409821892182"
-                    className="w-full bg-[#090E0C] border border-white/15 focus:border-[#D4AF37] rounded-xl p-3 text-xs font-mono text-white outline-none"
-                  />
-                </div>
-
-                {actionError && (
-                  <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 p-2.5 rounded-xl text-center">
-                    {actionError}
-                  </p>
-                )}
-
-                <div className="flex gap-2.5 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => handleApproveRedeem(selectedRequest)}
-                    disabled={actionLoading}
-                    className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-[#07150E] font-extrabold py-3 rounded-xl text-xs"
-                  >
-                    {actionLoading ? 'Settling...' : 'Mark Settled'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedRequest(null)}
-                    disabled={actionLoading}
-                    className="flex-1 bg-white/[0.06] hover:bg-white/[0.12] text-white font-bold py-3 rounded-xl text-xs"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+              )}
+            </section>
+          </>
         )}
       </div>
     </div>
