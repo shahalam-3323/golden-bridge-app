@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { AuthProvider, useAuth } from './context/AuthContext';
+import { AuthProvider, useAuth, TIER_CONFIG } from './context/AuthContext';
 import AdminPanel from './AdminPanel';
 import WelcomePage from './components/WelcomePage';
 import HomePage from './components/HomePage';
@@ -8,7 +8,7 @@ function DashboardContent() {
   const {
     user,
     userData,
-    authLoading,
+    loading,
     logout,
     signup,
     login,
@@ -16,7 +16,9 @@ function DashboardContent() {
     resetPassword,
     submitCardOrder,
     requestWithdrawal,
-    TIER_CONFIG,
+    requestCardReturn,
+    submitSupportTicket,
+    updateProfile,
   } = useAuth();
 
   const [refCode, setRefCode] = useState('');
@@ -32,7 +34,7 @@ function DashboardContent() {
     }
   }, []);
 
-  if (authLoading) {
+  if (loading) {
     return (
       <div className="min-h-screen bg-[#090D0C] flex items-center justify-center text-[#A6B0AA] text-sm font-medium">
         Loading...
@@ -40,7 +42,7 @@ function DashboardContent() {
     );
   }
 
-  if (user && userData?.role === 'admin') {
+  if (user && (userData?.role === 'admin' || user.email === 'admin@vyom.network')) {
     return <AdminPanel />;
   }
 
@@ -55,13 +57,10 @@ function DashboardContent() {
     resetPassword,
     submitCardOrder,
     requestWithdrawal,
-    TIER_CONFIG: TIER_CONFIG || {
-      starter: { capital: 2000, monthlyRate: 0.035 },
-      growth: { capital: 5000, monthlyRate: 0.045 },
-      elite: { capital: 10000, monthlyRate: 0.055 },
-      prime: { capital: 50000, monthlyRate: 0.07 },
-      signature: { capital: 100000, monthlyRate: 0.08 },
-    },
+    requestCardReturn,
+    submitSupportTicket,
+    updateProfile,
+    TIER_CONFIG,
     PROFIT_SPLIT: 0.5,
   };
 

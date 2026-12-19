@@ -9,7 +9,6 @@ import {
   Info,
 } from 'lucide-react';
 
-// --- 5 CAPITAL CARD TIERS ---
 const DECK_CARDS = [
   {
     id: 'growth',
@@ -88,7 +87,6 @@ const DECK_CARDS = [
   },
 ];
 
-// --- FEATURE POPOVER DETAILS ---
 const FEATURE_DETAILS = {
   'wealth-growth': {
     badge: '3.5%–8.0% / mo',
@@ -131,7 +129,6 @@ const FEATURE_DETAILS = {
   },
 };
 
-// --- LEGAL MODAL DETAILS ---
 const LEGAL_DETAILS = {
   terms: {
     badge: 'Legal',
@@ -197,7 +194,7 @@ export default function WelcomePage({ authContext, refCode }) {
   const showToastMsg = (msg) => {
     setToastMessage(msg);
     setShowToast(true);
-    setTimeout(() => setShowToast(false), 3000);
+    setTimeout(() => setShowToast(false), 3200);
   };
 
   const revealAuthFromDeck = (mode = 'signup') => {
@@ -231,18 +228,24 @@ export default function WelcomePage({ authContext, refCode }) {
 
     setLoading(true);
     try {
+      let res = null;
       if (authMode === 'signup') {
         if (typeof authContext?.signup !== 'function') {
           showToastMsg('Authentication service is not connected.');
           return;
         }
-        await authContext.signup(email, password, fullName, refCode);
+        // Matches AuthContext.signup(email, password, referralCodeInput, fullName)
+        res = await authContext.signup(email, password, refCode || '', fullName);
       } else {
         if (typeof authContext?.login !== 'function') {
           showToastMsg('Authentication service is not connected.');
           return;
         }
-        await authContext.login(email, password);
+        res = await authContext.login(email, password);
+      }
+
+      if (res?.error) {
+        showToastMsg(String(res.error).replace('Firebase: ', ''));
       }
     } catch (err) {
       const rawMsg = err?.message || 'Authentication failed. Please try again.';
@@ -261,7 +264,10 @@ export default function WelcomePage({ authContext, refCode }) {
 
     setLoading(true);
     try {
-      await authContext.loginWithGoogle(refCode);
+      const res = await authContext.loginWithGoogle(refCode || '');
+      if (res?.error) {
+        showToastMsg(String(res.error).replace('Firebase: ', ''));
+      }
     } catch (err) {
       const rawMsg = err?.message || 'Google sign-in failed. Please try again.';
       showToastMsg(rawMsg.replace('Firebase: ', ''));
@@ -733,48 +739,43 @@ export default function WelcomePage({ authContext, refCode }) {
 
       {modalData && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
           onClick={() => setModalData(null)}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
-            className="w-full max-w-sm rounded-2xl border border-[#D4AF37]/30 bg-[#101714] p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl bg-[#101714] border border-[#D4AF37]/35 p-5 shadow-2xl space-y-3"
           >
-            <div className="flex items-start justify-between gap-2 mb-3">
+            <div className="flex items-start justify-between gap-2">
               <div>
-                <span className="inline-block rounded-full border border-[#D4AF37]/30 bg-[#D4AF37]/10 px-2.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#F0A818]">
+                <span className="inline-block rounded-full bg-[#D4AF37]/15 border border-[#D4AF37]/35 px-2.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#E5C158]">
                   {modalData.badge}
                 </span>
-                <h3 className="mt-1.5 text-sm font-bold text-white">{modalData.title}</h3>
+                <h3 className="text-base font-bold text-white mt-1.5">{modalData.title}</h3>
               </div>
               <button
                 type="button"
                 onClick={() => setModalData(null)}
-                aria-label="Close"
-                className="rounded-full p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+                className="w-7 h-7 rounded-full bg-white/[0.06] flex items-center justify-center text-zinc-400 hover:text-white"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <p className="text-[11px] leading-relaxed text-zinc-400 mb-3">{modalData.desc}</p>
-            <ul className="space-y-2 border-t border-white/10 pt-3 text-[11px] leading-relaxed text-zinc-300">
-              {modalData.bullets.map((b, i) => (
-                <li key={i}>• {b}</li>
+            <p className="text-xs text-[#A6B0AA]">{modalData.desc}</p>
+            <ul className="space-y-1.5 text-xs text-zinc-300 list-disc pl-4">
+              {modalData.bullets.map((b, idx) => (
+                <li key={idx}>{b}</li>
               ))}
             </ul>
           </div>
         </div>
       )}
 
-      <div
-        className={`fixed top-6 left-1/2 -translate-x-1/2 z-50 bg-[#101714] border border-[#D4AF37] text-[#F0A818] px-4 py-2 rounded-full text-xs font-bold shadow-2xl transition-all duration-300 whitespace-nowrap ${
-          showToast
-            ? 'opacity-100 translate-y-0'
-            : 'opacity-0 -translate-y-4 pointer-events-none'
-        }`}
-      >
-        {toastMessage}
-      </div>
+      {showToast && toastMessage && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-sm w-[90%] rounded-xl bg-[#161F1A] border border-[#D4AF37]/45 px-4 py-2.5 text-center text-xs font-medium text-white shadow-xl">
+          {toastMessage}
+        </div>
+      )}
     </div>
   );
 }

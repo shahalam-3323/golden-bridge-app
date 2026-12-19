@@ -5,6 +5,8 @@ import {
   createUserWithEmailAndPassword,
   signOut,
   sendPasswordResetEmail,
+  GoogleAuthProvider,
+  signInWithPopup,
 } from 'firebase/auth';
 import {
   doc,
@@ -31,10 +33,11 @@ export const LEVEL_1_REFERRAL_BONUS = 200;
 export const LEVEL_2_REFERRAL_BONUS = 50;
 export const MIN_WITHDRAWAL_AMOUNT = 100;
 
-const SECONDS_IN_MONTH = 30 * 24 * 60 * 60; // 2,592,000 seconds
-const MS_IN_DAY = 24 * 60 * 60 * 1000; // 86,400,000 ms
+const SECONDS_IN_MONTH = 30 * 24 * 60 * 60;
+const MS_IN_DAY = 24 * 60 * 60 * 1000;
 const MAX_PENDING_ORDERS = 10;
 const MAX_PENDING_REDEEMS = 5;
+const MAX_SUPPORT_TICKETS = 50;
 
 export const TIER_CONFIG = {
   starter: {
@@ -74,7 +77,32 @@ export const TIER_CONFIG = {
   },
 };
 
-// Generates collision-resistant IDs combining timestamp + cryptographic randomness (BUG-08)
+function formatAuthError(err, fallback = 'Authentication failed.') {
+  const code = err?.code || '';
+  if (code === 'auth/invalid-credential' || code === 'auth/user-not-found' || code === 'auth/wrong-password') {
+    return 'Invalid email or password. Please check your credentials or sign up first.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'This email is already registered. Please sign in instead.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password should be at least 6 characters long.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid email address.';
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return 'Email/Password or Google sign-in is disabled in Firebase Console.';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google sign-in popup was closed before completing login.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many attempts. Please wait a moment and try again.';
+  }
+  return err?.message || fallback;
+}
+
 function generateUniqueId(prefix) {
   const ts = Date.now().toString(36).toUpperCase();
   let rand = '';
@@ -96,7 +124,6 @@ function generateUniqueId(prefix) {
   return `${prefix}-${ts}-${rand}`;
 }
 
-// Safely converts Firestore Timestamp, ISO string, or numeric epoch to milliseconds
 export function toEpochMs(value) {
   if (!value) return null;
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -111,7 +138,6 @@ export function toEpochMs(value) {
   return null;
 }
 
-// Shared server-offset state so lock-in & growth do not blindly trust tampered client clocks (BUG-01)
 let serverClockOffsetMs = 0;
 
 export function getServerNowMs(clientNowMs = Date.now()) {
@@ -127,9 +153,34 @@ function generateReferralCode(uid) {
   return `VYOM-${clean || 'USER'}${suffix}`;
 }
 
-/**
- * Evaluates 180-day lock-in status using server-aligned timestamp & Firestore Timestamp fields (BUG-01)
- */
+function buildInitialProfile(fbUser, resolvedReferrerUid = '', cleanRef = '', fullName = '') {
+  const isDefaultAdmin = fbUser.email === 'admin@vyom.network';
+  return {
+    uid: fbUser.uid,
+    email: fbUser.email || '',
+    fullName: String(fullName || fbUser.displayName || '').trim(),
+    phone: '',
+    upiId: '',
+    profileCompleted: false,
+    role: isDefaultAdmin ? 'admin' : 'user',
+    referralCode: generateReferralCode(fbUser.uid),
+    referredBy: resolvedReferrerUid ? cleanRef : '',
+    referredByUid: resolvedReferrerUid && resolvedReferrerUid !== fbUser.uid ? resolvedReferrerUid : '',
+    availableFund: 0,
+    redeemedGross: 0,
+    referralEarnings: 0,
+    referralCount: 0,
+    secondaryCount: 0,
+    creditedReferralOrders: {},
+    pendingPurchases: [],
+    pendingRedeems: [],
+    supportTickets: [],
+    history: [],
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+}
+
 export function getCardLockStatus(order, rawNowMs = Date.now()) {
   const effectiveNowMs = getServerNowMs(rawNowMs);
   const lockDays = Number(order?.lockInDays) || LOCK_IN_DAYS;
@@ -166,10 +217,6 @@ export function getCardLockStatus(order, rawNowMs = Date.now()) {
   };
 }
 
-/**
- * Computes pure per-second card growth across approved cards.
- * Stops immediately once returnRequested OR capitalReturned is true (BUG-05).
- */
 export function calculatePureCardGrowth(profile, rawNowMs = Date.now()) {
   if (!profile) return 0;
   const effectiveNowMs = getServerNowMs(rawNowMs);
@@ -178,7 +225,6 @@ export function calculatePureCardGrowth(profile, rawNowMs = Date.now()) {
   let totalGrowth = 0;
   for (const ord of purchases) {
     if (!ord || ord.status !== 'approved') continue;
-    // Stop growth immediately if user requested capital return or admin already returned capital (BUG-05)
     if (ord.returnRequested || ord.capitalReturned) continue;
 
     const startMs = toEpochMs(ord.activatedAt) ?? toEpochMs(ord.reviewedAt);
@@ -195,23 +241,26 @@ export function calculatePureCardGrowth(profile, rawNowMs = Date.now()) {
   return Number(totalGrowth.toFixed(6));
 }
 
-/**
- * Computes net live growth shown on the Vault card:
- * Pure active card growth + approved referral/settled credits - redeemed amounts.
- */
+export function getLockedPendingWithdrawals(profile) {
+  if (!profile || !Array.isArray(profile.pendingRedeems)) return 0;
+  return profile.pendingRedeems
+    .filter((item) => item && item.status === 'pending')
+    .reduce((sum, item) => sum + (Number(item?.amount ?? item?.grossAmount) || 0), 0);
+}
+
 export function calculateLiveCardGrowth(profile, rawNowMs = Date.now()) {
   if (!profile) return 0;
   const pureGrowth = calculatePureCardGrowth(profile, rawNowMs);
   const referralAndSettled = Number(profile.availableFund) || 0;
   const redeemedSoFar = Number(profile.redeemedGross) || 0;
+  const lockedPending = getLockedPendingWithdrawals(profile);
 
-  return Math.max(0, Number((pureGrowth + referralAndSettled - redeemedSoFar).toFixed(4)));
+  return Math.max(
+    0,
+    Number((pureGrowth + referralAndSettled - redeemedSoFar - lockedPending).toFixed(4))
+  );
 }
 
-/**
- * Computes accrued profit eligible for withdrawal from active/matured cards.
- * Stops accruing if returnRequested or capitalReturned is true (BUG-05).
- */
 export function calculateUnlockedCardProfit(profile, rawNowMs = Date.now()) {
   if (!profile) return 0;
   const effectiveNowMs = getServerNowMs(rawNowMs);
@@ -242,7 +291,6 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const clockSyncedRef = useRef(false);
 
-  // Sync client-to-Firestore server clock offset once per session using a lightweight transaction/doc check (BUG-01)
   const syncServerClockOffset = useCallback(async (uid) => {
     if (!uid || clockSyncedRef.current) return;
     try {
@@ -258,7 +306,7 @@ export function AuthProvider({ children }) {
         clockSyncedRef.current = true;
       }
     } catch {
-      // Non-fatal: keeps offset at 0 if offline; Firestore rules still enforce server request.time
+      // Non-fatal fallback
     }
   }, []);
 
@@ -286,33 +334,7 @@ export function AuthProvider({ children }) {
       try {
         const initialSnap = await getDoc(userRef);
         if (!initialSnap.exists()) {
-          const isDefaultAdmin = fbUser.email === 'admin@vyom.network';
-          // Clean user schema without unused legacy fields (BUG-13)
-          const newProfile = {
-            uid: fbUser.uid,
-            email: fbUser.email || '',
-            fullName: fbUser.displayName || '',
-            phone: '',
-            upiId: '',
-            profileCompleted: false,
-            role: isDefaultAdmin ? 'admin' : 'user',
-            referralCode: generateReferralCode(fbUser.uid),
-            referredBy: '',
-            referredByUid: '',
-            availableFund: 0,
-            redeemedGross: 0,
-            referralEarnings: 0,
-            referralCount: 0,
-            secondaryCount: 0,
-            creditedReferralOrders: {},
-            pendingPurchases: [],
-            pendingRedeems: [],
-            supportTickets: [],
-            history: [],
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          await setDoc(userRef, newProfile);
+          await setDoc(userRef, buildInitialProfile(fbUser));
         }
       } catch (err) {
         console.error('Error initializing user profile:', err);
@@ -348,73 +370,116 @@ export function AuthProvider({ children }) {
   }, [syncServerClockOffset]);
 
   const login = async (email, password) => {
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail || !password) {
+      return { error: 'Please enter both email and password.' };
+    }
     try {
-      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
       return { user: cred.user };
     } catch (err) {
-      return { error: err?.message || 'Login failed.' };
+      return { error: formatAuthError(err, 'Login failed.') };
     }
   };
 
   const signup = async (email, password, referralCodeInput = '', fullName = '') => {
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail || !password) {
+      return { error: 'Please enter email and password.' };
+    }
+    if (password.length < 6) {
+      return { error: 'Password must be at least 6 characters.' };
+    }
+
     try {
       const cleanRef = String(referralCodeInput || '').trim().toUpperCase();
       let resolvedReferrerUid = '';
 
       if (cleanRef) {
-        const refQuery = query(
-          collection(db, 'users'),
-          where('referralCode', '==', cleanRef),
-          limit(1)
-        );
-        const refSnap = await getDocs(refQuery);
-        if (!refSnap.empty) {
-          resolvedReferrerUid = refSnap.docs[0].id;
+        try {
+          const refQuery = query(
+            collection(db, 'users'),
+            where('referralCode', '==', cleanRef),
+            limit(1)
+          );
+          const refSnap = await getDocs(refQuery);
+          if (!refSnap.empty) {
+            resolvedReferrerUid = refSnap.docs[0].id;
+          }
+        } catch {
+          // Non-fatal if referral lookup fails before auth
         }
       }
 
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
       const fbUser = cred.user;
-      const isDefaultAdmin = fbUser.email === 'admin@vyom.network';
 
-      const profileDoc = {
-        uid: fbUser.uid,
-        email: fbUser.email || '',
-        fullName: String(fullName || '').trim(),
-        phone: '',
-        upiId: '',
-        profileCompleted: false,
-        role: isDefaultAdmin ? 'admin' : 'user',
-        referralCode: generateReferralCode(fbUser.uid),
-        referredBy: resolvedReferrerUid ? cleanRef : '',
-        referredByUid: resolvedReferrerUid !== fbUser.uid ? resolvedReferrerUid : '',
-        availableFund: 0,
-        redeemedGross: 0,
-        referralEarnings: 0,
-        referralCount: 0,
-        secondaryCount: 0,
-        creditedReferralOrders: {},
-        pendingPurchases: [],
-        pendingRedeems: [],
-        supportTickets: [],
-        history: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
+      try {
+        await setDoc(
+          doc(db, 'users', fbUser.uid),
+          buildInitialProfile(fbUser, resolvedReferrerUid, cleanRef, fullName)
+        );
+      } catch (profileErr) {
+        console.error('Profile creation after signup failed:', profileErr);
+      }
 
-      await setDoc(doc(db, 'users', fbUser.uid), profileDoc);
       return { user: fbUser };
     } catch (err) {
-      return { error: err?.message || 'Registration failed.' };
+      return { error: formatAuthError(err, 'Registration failed.') };
+    }
+  };
+
+  const loginWithGoogle = async (referralCodeInput = '') => {
+    try {
+      const cleanRef = String(referralCodeInput || '').trim().toUpperCase();
+      let resolvedReferrerUid = '';
+
+      if (cleanRef) {
+        try {
+          const refQuery = query(
+            collection(db, 'users'),
+            where('referralCode', '==', cleanRef),
+            limit(1)
+          );
+          const refSnap = await getDocs(refQuery);
+          if (!refSnap.empty) {
+            resolvedReferrerUid = refSnap.docs[0].id;
+          }
+        } catch {
+          // Non-fatal lookup
+        }
+      }
+
+      const provider = new GoogleAuthProvider();
+      const cred = await signInWithPopup(auth, provider);
+      const fbUser = cred.user;
+      const userRef = doc(db, 'users', fbUser.uid);
+
+      try {
+        const snap = await getDoc(userRef);
+        if (!snap.exists()) {
+          await setDoc(userRef, buildInitialProfile(fbUser, resolvedReferrerUid, cleanRef));
+        }
+      } catch (profileErr) {
+        console.error('Profile creation after Google sign-in failed:', profileErr);
+      }
+
+      return { user: fbUser };
+    } catch (err) {
+      return { error: formatAuthError(err, 'Google sign-in failed.') };
     }
   };
 
   const resetPassword = async (email) => {
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail) {
+      return { error: 'Please enter your email address first.' };
+    }
     try {
-      await sendPasswordResetEmail(auth, email.trim());
-      return { success: true };
+      await sendPasswordResetEmail(auth, cleanEmail);
+      return { success: true, message: 'Password reset link sent to your email.' };
     } catch (err) {
-      return { error: err?.message || 'Could not send reset email.' };
+      return { error: formatAuthError(err, 'Could not send reset email.') };
     }
   };
 
@@ -442,10 +507,6 @@ export function AuthProvider({ children }) {
     }
   };
 
-  /**
-   * Submits a new card order atomically with one-time UTR lock.
-   * Handles mid-flight network drop after transaction commit safely (BUG-07, BUG-08).
-   */
   const submitCardOrder = async (cartItems, bankUtr, agreedDisclosure = false) => {
     if (!user?.uid) return { error: 'Please sign in first.' };
     if (!agreedDisclosure) {
@@ -473,14 +534,11 @@ export function AuthProvider({ children }) {
       const utrRef = doc(db, 'used_utrs', cleanUtr);
 
       await runTransaction(db, async (tx) => {
-        const [userSnap, utrSnap] = await Promise.all([tx.get(userRef), tx.get(utrRef)]);
-
+const userSnap = await tx.get(userRef);
         if (!userSnap.exists()) {
           throw new Error('User profile not found.');
         }
-        if (utrSnap.exists()) {
-          throw new Error('This UTR has already been submitted.');
-        }
+        
 
         const currentData = userSnap.data();
         const existingPurchases = Array.isArray(currentData.pendingPurchases)
@@ -547,11 +605,18 @@ export function AuthProvider({ children }) {
           orderIds: newOrders.map((o) => o.orderId),
           createdAt: serverTimestamp(),
         });
+const historyCapacity = Math.max(
+  0,
+  100 - existingHistory.length
+);
 
+const historyToAdd = newHistoryEntries.slice(
+  0,
+  historyCapacity
+);
         tx.update(userRef, {
           pendingPurchases: [...existingPurchases, ...newOrders],
-          history: [...newHistoryEntries, ...existingHistory].slice(0, 100),
-          updatedAt: serverTimestamp(),
+history: [...historyToAdd, ...existingHistory],          updatedAt: serverTimestamp(),
         });
       });
 
@@ -569,11 +634,6 @@ export function AuthProvider({ children }) {
     }
   };
 
-  /**
-   * Admin-only atomic approval of a pending card order.
-   * Activates card with server Timestamp, sets 180d lock-in, and idempotently credits
-   * Level 1 (₹200) and Level 2 (₹50) referral bonuses per active card (BUG-06).
-   */
   const approveCardOrder = async (targetUid, orderId) => {
     if (!user?.uid) return { error: 'Admin authentication required.' };
     if (!targetUid || !orderId) return { error: 'Missing target user or order ID.' };
@@ -590,7 +650,6 @@ export function AuthProvider({ children }) {
       const initialTargetData = initialTargetSnap.data();
       let level1Uid = initialTargetData.referredByUid || null;
 
-      // Resolve Level 1 UID if only referralCode was stored
       if (!level1Uid && initialTargetData.referredBy) {
         const q1 = query(
           collection(db, 'users'),
@@ -697,15 +756,18 @@ export function AuthProvider({ children }) {
           updatedAt: serverTimestamp(),
         });
 
-        // Idempotent Level 1 Referral Credit (₹200 per active card)
         if (!alreadyCreditedOnTarget && l1Snap && l1Snap.exists()) {
           const l1Data = l1Snap.data();
           const l1Credited = l1Data.creditedReferralOrders || {};
           if (!l1Credited[payoutKey]) {
             const l1History = Array.isArray(l1Data.history) ? l1Data.history : [];
             tx.update(level1Ref, {
-              availableFund: Number(((Number(l1Data.availableFund) || 0) + LEVEL_1_REFERRAL_BONUS).toFixed(2)),
-              referralEarnings: Number(((Number(l1Data.referralEarnings) || 0) + LEVEL_1_REFERRAL_BONUS).toFixed(2)),
+              availableFund: Number(
+                ((Number(l1Data.availableFund) || 0) + LEVEL_1_REFERRAL_BONUS).toFixed(2)
+              ),
+              referralEarnings: Number(
+                ((Number(l1Data.referralEarnings) || 0) + LEVEL_1_REFERRAL_BONUS).toFixed(2)
+              ),
               referralCount: (Number(l1Data.referralCount) || 0) + 1,
               creditedReferralOrders: {
                 ...l1Credited,
@@ -727,15 +789,18 @@ export function AuthProvider({ children }) {
           }
         }
 
-        // Idempotent Level 2 Referral Credit (₹50 per active card)
         if (!alreadyCreditedOnTarget && l2Snap && l2Snap.exists()) {
           const l2Data = l2Snap.data();
           const l2Credited = l2Data.creditedReferralOrders || {};
           if (!l2Credited[payoutKey]) {
             const l2History = Array.isArray(l2Data.history) ? l2Data.history : [];
             tx.update(level2Ref, {
-              availableFund: Number(((Number(l2Data.availableFund) || 0) + LEVEL_2_REFERRAL_BONUS).toFixed(2)),
-              referralEarnings: Number(((Number(l2Data.referralEarnings) || 0) + LEVEL_2_REFERRAL_BONUS).toFixed(2)),
+              availableFund: Number(
+                ((Number(l2Data.availableFund) || 0) + LEVEL_2_REFERRAL_BONUS).toFixed(2)
+              ),
+              referralEarnings: Number(
+                ((Number(l2Data.referralEarnings) || 0) + LEVEL_2_REFERRAL_BONUS).toFixed(2)
+              ),
               secondaryCount: (Number(l2Data.secondaryCount) || 0) + 1,
               creditedReferralOrders: {
                 ...l2Credited,
@@ -772,97 +837,81 @@ export function AuthProvider({ children }) {
     }
   };
 
-  /**
-   * Requests return of card principal after 180-day lock-in completes (BUG-01, BUG-05, BUG-07).
-   */
   const requestCardReturn = async (orderId, payoutUpi = '') => {
     if (!user?.uid) return { error: 'Please sign in first.' };
     if (!orderId) return { error: 'Invalid card order.' };
 
-    let txCommitted = false;
-
     try {
-      const userRef = doc(db, 'users', user.uid);
+      const purchases = Array.isArray(userData?.pendingPurchases) ? userData.pendingPurchases : [];
+      const cardOrder = purchases.find((o) => o?.orderId === orderId);
 
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(userRef);
-        if (!snap.exists()) throw new Error('Profile not found.');
+      if (!cardOrder) return { error: 'Card order not found.' };
+      if (cardOrder.status !== 'approved') return { error: 'Card is not active yet.' };
+      if (cardOrder.capitalReturned) return { error: 'Card capital has already been returned.' };
 
-        const data = snap.data();
-        const purchases = Array.isArray(data.pendingPurchases) ? [...data.pendingPurchases] : [];
-        const idx = purchases.findIndex((o) => o?.orderId === orderId);
-        if (idx === -1) throw new Error('Card order not found.');
-
-        const cardOrder = purchases[idx];
-        if (cardOrder.status !== 'approved') {
-          throw new Error('Card is not active yet.');
-        }
-        if (cardOrder.capitalReturned) {
-          throw new Error('Card capital has already been returned.');
-        }
-        if (cardOrder.returnRequested) {
-          throw new Error('Capital return request has already been submitted.');
-        }
-
-        const lockInfo = getCardLockStatus(cardOrder);
-        if (!lockInfo.isUnlocked) {
-          throw new Error(
-            `Card capital is locked for ${lockInfo.remainingDays} more day(s) under the 180-day lock-in.`
-          );
-        }
-
-        const returnReqId = generateUniqueId('RET');
-        const nowIso = new Date(getServerNowMs()).toISOString();
-        const destUpi = String(payoutUpi || data.upiId || '').trim();
-
-        purchases[idx] = {
-          ...cardOrder,
-          returnRequested: true,
-          returnRequestedAt: nowIso,
-          returnRequestId: returnReqId,
-          returnPayoutUpi: destUpi,
+      const lockInfo = getCardLockStatus(cardOrder);
+      if (!lockInfo.isUnlocked) {
+        return {
+          error: `Card capital is locked for ${lockInfo.remainingDays} more day(s) under the 180-day lock-in.`,
         };
+      }
 
-        const history = Array.isArray(data.history) ? data.history : [];
-        tx.update(userRef, {
-          pendingPurchases: purchases,
-          lastReturnRequestAt: serverTimestamp(),
-          history: [
-            {
-              refId: returnReqId,
-              type: 'Capital Return Requested',
-              detail: `${cardOrder.cardName} principal return (${cardOrder.amount}) queued for admin approval`,
-              amount: Number(cardOrder.amount) || 0,
-              status: 'Pending Admin',
-              date: nowIso,
-            },
-            ...history,
-          ].slice(0, 100),
-          updatedAt: serverTimestamp(),
-        });
+      const existingQ = query(
+        collection(db, 'return_requests'),
+        where('uid', '==', user.uid),
+        where('orderId', '==', orderId),
+        where('status', '==', 'pending'),
+        limit(1)
+      );
+      const existingSnap = await getDocs(existingQ);
+      if (!existingSnap.empty) {
+        return { error: 'Capital return request has already been submitted.' };
+      }
+
+      const requestId = generateUniqueId('RET');
+      const nowIso = new Date(getServerNowMs()).toISOString();
+      const destUpi = String(payoutUpi || userData?.upiId || '').trim();
+
+      await setDoc(doc(db, 'return_requests', requestId), {
+        requestId,
+        orderId,
+        uid: user.uid,
+        amount: Number(cardOrder.amount) || 0,
+        cardName: cardOrder.cardName || 'Capital Card',
+        destinationUpi: destUpi,
+        status: 'pending',
+        requestedAt: nowIso,
+        createdAt: serverTimestamp(),
       });
 
-      txCommitted = true;
+      const userRef = doc(db, 'users', user.uid);
+      const history = Array.isArray(userData?.history) ? userData.history : [];
+      await updateDoc(userRef, {
+        lastReturnRequestAt: serverTimestamp(),
+        history: [
+          {
+            refId: requestId,
+            type: 'Capital Return Requested',
+            detail: `${cardOrder.cardName} principal return (${cardOrder.amount}) queued for admin approval`,
+            amount: Number(cardOrder.amount) || 0,
+            status: 'Pending Admin',
+            date: nowIso,
+          },
+          ...history,
+        ].slice(0, 100),
+        updatedAt: serverTimestamp(),
+      });
+
       return {
         success: true,
         message:
           'Capital withdrawal request sent to Admin for approval. Once approved, amount will be sent to your payout/wallet.',
       };
     } catch (err) {
-      if (txCommitted) {
-        return {
-          success: true,
-          partialSync: true,
-          message: 'Capital return request recorded; syncing latest status...',
-        };
-      }
       return { error: err?.message || 'Unable to submit capital return request.' };
     }
   };
 
-  /**
-   * Submits a withdrawal request from accrued growth & referral earnings (min ₹100) (BUG-07, BUG-08).
-   */
   const requestWithdrawal = async (amount, method = 'upi', destination = '') => {
     if (!user?.uid) return { error: 'Please sign in first.' };
 
@@ -907,7 +956,9 @@ export function AuthProvider({ children }) {
         );
 
         if (numericAmount > maxWithdrawable) {
-          throw new Error(`Insufficient withdrawable balance (Available: ₹${maxWithdrawable.toFixed(2)}).`);
+          throw new Error(
+            `Insufficient withdrawable balance (Available: ₹${maxWithdrawable.toFixed(2)}).`
+          );
         }
 
         const reqId = generateUniqueId('WDR');
@@ -951,27 +1002,25 @@ export function AuthProvider({ children }) {
           message: 'Withdrawal request recorded; syncing latest status...',
         };
       }
-      return { error: err?.message || 'Withdrawal request failed.' };
+      return { error: err?.message || 'Could not submit withdrawal request.' };
     }
   };
 
-  /**
-   * Submits a support ticket inside a Firestore transaction (BUG-07, BUG-08, BUG-12).
-   */
-  const submitSupportTicket = async (subject, message, category = 'general') => {
+  const submitSupportTicket = async ({ subject = '', category = 'General', message = '' } = {}) => {
     if (!user?.uid) return { error: 'Please sign in first.' };
 
-    const cleanSubject = String(subject || '').trim();
+    const cleanSubject = String(subject || '').trim() || 'Support Request';
+    const cleanCategory = String(category || 'General').trim();
     const cleanMessage = String(message || '').trim();
-    if (!cleanSubject || !cleanMessage) {
-      return { error: 'Subject and message are required.' };
+
+    if (cleanMessage.length < 4) {
+      return { error: 'Please enter a message (at least 4 characters).' };
     }
 
     let txCommitted = false;
 
     try {
       const userRef = doc(db, 'users', user.uid);
-      const ticketId = generateUniqueId('TKT');
 
       await runTransaction(db, async (tx) => {
         const snap = await tx.get(userRef);
@@ -979,45 +1028,59 @@ export function AuthProvider({ children }) {
 
         const data = snap.data();
         const existingTickets = Array.isArray(data.supportTickets) ? data.supportTickets : [];
+        const existingHistory = Array.isArray(data.history) ? data.history : [];
+
+        const ticketId = generateUniqueId('TKT');
         const nowIso = new Date(getServerNowMs()).toISOString();
 
         const newTicket = {
           ticketId,
-          category: String(category || 'general'),
+          uid: user.uid,
           subject: cleanSubject,
+          category: cleanCategory,
           message: cleanMessage,
           status: 'open',
           createdAt: nowIso,
-          adminReply: '',
         };
 
         tx.update(userRef, {
-          supportTickets: [newTicket, ...existingTickets].slice(0, 50),
+          supportTickets: [newTicket, ...existingTickets].slice(0, MAX_SUPPORT_TICKETS),
+          history: [
+            {
+              refId: ticketId,
+              type: 'Support Ticket Created',
+              detail: `${cleanCategory}: ${cleanSubject}`,
+              amount: 0,
+              status: 'Open',
+              date: nowIso,
+            },
+            ...existingHistory,
+          ].slice(0, 100),
           updatedAt: serverTimestamp(),
         });
       });
 
       txCommitted = true;
-      return { success: true, ticketId };
+      return { success: true, message: 'Support ticket submitted.' };
     } catch (err) {
       if (txCommitted) {
         return {
           success: true,
           partialSync: true,
-          message: 'Support ticket submitted; syncing latest status...',
+          message: 'Ticket recorded on server; syncing status...',
         };
       }
-      return { error: err?.message || 'Failed to submit support ticket.' };
+      return { error: err?.message || 'Could not submit support ticket.' };
     }
   };
 
   const value = {
     user,
     userData,
-    userProfile: userData,
     loading,
     login,
     signup,
+    loginWithGoogle,
     resetPassword,
     logout,
     updateProfile,
@@ -1026,12 +1089,6 @@ export function AuthProvider({ children }) {
     requestCardReturn,
     requestWithdrawal,
     submitSupportTicket,
-    TIER_CONFIG,
-    LOCK_IN_DAYS,
-    MONTHLY_RATE,
-    LEVEL_1_REFERRAL_BONUS,
-    LEVEL_2_REFERRAL_BONUS,
-    MIN_WITHDRAWAL_AMOUNT,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -1039,8 +1096,8 @@ export function AuthProvider({ children }) {
 
 export function useAuth() {
   const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
   return ctx;
 }
+
+export default AuthContext;
