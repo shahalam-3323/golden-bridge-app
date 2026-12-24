@@ -28,3 +28,4 @@ yarn-error.log*
 # backups / archives
 *.zip
 project_rules.md
+.firebase/ 

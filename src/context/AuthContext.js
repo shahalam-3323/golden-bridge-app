@@ -153,8 +153,10 @@ function generateReferralCode(uid) {
   return `VYOM-${clean || 'USER'}${suffix}`;
 }
 
+
 function buildInitialProfile(fbUser, resolvedReferrerUid = '', cleanRef = '', fullName = '') {
   const isDefaultAdmin = fbUser.email === 'admin@vyom.network';
+
   return {
     uid: fbUser.uid,
     email: fbUser.email || '',
@@ -163,23 +165,35 @@ function buildInitialProfile(fbUser, resolvedReferrerUid = '', cleanRef = '', fu
     upiId: '',
     profileCompleted: false,
     role: isDefaultAdmin ? 'admin' : 'user',
+
     referralCode: generateReferralCode(fbUser.uid),
     referredBy: resolvedReferrerUid ? cleanRef : '',
-    referredByUid: resolvedReferrerUid && resolvedReferrerUid !== fbUser.uid ? resolvedReferrerUid : '',
+    referredByUid:
+      resolvedReferrerUid && resolvedReferrerUid !== fbUser.uid
+        ? resolvedReferrerUid
+        : '',
+
+    activeCards: [],
+    bonusUnlocked: false,
+    customDeposits: [],
+
     availableFund: 0,
     redeemedGross: 0,
     referralEarnings: 0,
     referralCount: 0,
     secondaryCount: 0,
     creditedReferralOrders: {},
+
     pendingPurchases: [],
     pendingRedeems: [],
     supportTickets: [],
     history: [],
+
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 }
+
 
 export function getCardLockStatus(order, rawNowMs = Date.now()) {
   const effectiveNowMs = getServerNowMs(rawNowMs);
