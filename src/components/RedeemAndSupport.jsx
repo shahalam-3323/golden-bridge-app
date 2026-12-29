@@ -122,11 +122,11 @@ export default function RedeemAndSupport({ onBack, initialSection = 'redeem' }) 
 
     setTicketSubmitting(true);
     try {
-      const res = await submitSupportTicket(
-        ticketSubject.trim(),
-        ticketMessage.trim(),
-        ticketCategory
-      );
+      const res = await submitSupportTicket({
+  subject: ticketSubject.trim(),
+  message: ticketMessage.trim(),
+  category: ticketCategory,
+});
       if (res?.error) {
         setTicketFeedback({ type: 'error', text: res.error });
       } else {

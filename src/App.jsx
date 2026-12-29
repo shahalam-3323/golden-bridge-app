@@ -27,7 +27,12 @@ function DashboardContent() {
     try {
       if (typeof window === 'undefined') return;
       const params = new URLSearchParams(window.location.search);
-      const ref = (params.get('ref') || '').trim();
+      let ref = (params.get('ref') || params.get('startapp') || '').trim();
+
+      if (!ref && window.Telegram?.WebApp?.initDataUnsafe?.start_param) {
+        ref = String(window.Telegram.WebApp.initDataUnsafe.start_param).trim();
+      }
+
       if (ref) setRefCode(ref);
     } catch {
       // Ignore URL parsing issues

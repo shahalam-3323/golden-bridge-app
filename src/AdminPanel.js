@@ -16,6 +16,7 @@ export default function AdminPanel() {
   const { approveCardOrder, LOCK_IN_DAYS, MONTHLY_RATE } = useAuth();
 
   const [users, setUsers] = useState([]);
+  const [returnRequests, setReturnRequests] = useState([]);
   const [loadingUsers, setLoadingUsers] = useState(true);
   const [busyKey, setBusyKey] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -25,14 +26,24 @@ export default function AdminPanel() {
     setLoadingUsers(true);
     setErrorMsg('');
     try {
-      const snap = await getDocs(collection(db, 'users'));
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...d.data(),
-      }));
-      setUsers(list);
+      const [uSnap, rSnap] = await Promise.all([
+        getDocs(collection(db, 'users')),
+        getDocs(collection(db, 'return_requests')),
+      ]);
+      setUsers(
+        uSnap.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }))
+      );
+      setReturnRequests(
+        rSnap.docs.map((d) => ({
+          id: d.id,
+          ...d.data(),
+        }))
+      );
     } catch (err) {
-      setErrorMsg(err?.message || 'Failed to load users.');
+      setErrorMsg(err?.message || 'Failed to load data.');
     } finally {
       setLoadingUsers(false);
     }
@@ -58,9 +69,9 @@ export default function AdminPanel() {
         setStatusMsg(
           res?.partialSync
             ? `Order ${order.orderId} committed; syncing...`
-            : `Approved ${order.cardName} (${order.orderId}) with ${LOCK_IN_DAYS || 180}d lock-in & ${(
-                (MONTHLY_RATE || 0.05) * 100
-              ).toFixed(0)}% rate.`
+            : `Approved ${order.cardName} (${order.orderId}) with ${
+                LOCK_IN_DAYS || 180
+              }d lock-in & ${((MONTHLY_RATE || 0.05) * 100).toFixed(0)}% rate.`
         );
         await fetchUsers();
       }
@@ -85,7 +96,9 @@ export default function AdminPanel() {
         const snap = await tx.get(userRef);
         if (!snap.exists()) throw new Error('User not found.');
         const data = snap.data();
-        const purchases = Array.isArray(data.pendingPurchases) ? [...data.pendingPurchases] : [];
+        const purchases = Array.isArray(data.pendingPurchases)
+          ? [...data.pendingPurchases]
+          : [];
         const idx = purchases.findIndex((p) => p?.orderId === order.orderId);
         if (idx === -1) throw new Error('Order not found.');
         if (purchases[idx].status !== 'pending') {
@@ -106,7 +119,9 @@ export default function AdminPanel() {
             {
               refId: order.orderId,
               type: 'Card Order Rejected',
-              detail: `${order.cardName} (${order.amount}) • UTR ${order.bankUtr || 'N/A'}`,
+              detail: `${order.cardName} (${order.amount}) • UTR ${
+                order.bankUtr || 'N/A'
+              }`,
               amount: Number(order.amount) || 0,
               status: 'Rejected',
               date: nowTs.toDate().toISOString(),
@@ -126,56 +141,75 @@ export default function AdminPanel() {
     }
   };
 
-  // Approve 180-day matured capital return request & stop per-second growth via capitalReturned: true (BUG-05)
-  const handleApproveCapitalReturn = async (targetUser, order) => {
-    const actionKey = `ret_${targetUser.id}_${order.orderId}`;
+  // Approve capital return request from return_requests collection (180-day matured)
+  const handleApproveReturnRequest = async (reqDoc) => {
+    const actionKey = `retreq_${reqDoc.id}`;
     if (busyKey) return;
     setBusyKey(actionKey);
     setStatusMsg('');
     setErrorMsg('');
 
     try {
-      const userRef = doc(db, 'users', targetUser.id);
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(userRef);
-        if (!snap.exists()) throw new Error('User not found.');
-        const data = snap.data();
-        const purchases = Array.isArray(data.pendingPurchases) ? [...data.pendingPurchases] : [];
-        const idx = purchases.findIndex((p) => p?.orderId === order.orderId);
-        if (idx === -1) throw new Error('Order not found.');
+      const reqRef = doc(db, 'return_requests', reqDoc.id);
+      const userRef = doc(db, 'users', reqDoc.uid);
 
-        const targetOrder = purchases[idx];
-        if (!targetOrder.returnRequested) {
-          throw new Error('Capital return was not requested by user.');
+      await runTransaction(db, async (tx) => {
+        const [reqSnap, userSnap] = await Promise.all([
+          tx.get(reqRef),
+          tx.get(userRef),
+        ]);
+        if (!reqSnap.exists()) throw new Error('Return request not found.');
+        if (!userSnap.exists()) throw new Error('User not found.');
+
+        const reqData = reqSnap.data();
+        if (reqData.status !== 'pending') {
+          throw new Error(`Request is already ${reqData.status}.`);
         }
-        if (targetOrder.capitalReturned) {
-          throw new Error('Capital return already completed.');
-        }
+
+        const data = userSnap.data();
+        const purchases = Array.isArray(data.pendingPurchases)
+          ? [...data.pendingPurchases]
+          : [];
+        const idx = purchases.findIndex((p) => p?.orderId === reqData.orderId);
+        if (idx === -1) throw new Error('Card order not found.');
 
         const nowTs = Timestamp.now();
-        const principal = Number(targetOrder.amount) || 0;
+        const nowIso = nowTs.toDate().toISOString();
+        const principal =
+          Number(reqData.amount) || Number(purchases[idx].amount) || 0;
 
         purchases[idx] = {
-          ...targetOrder,
+          ...purchases[idx],
           returnRequested: false,
           capitalReturned: true,
           capitalReturnedAt: nowTs,
         };
 
         const history = Array.isArray(data.history) ? data.history : [];
+
+        tx.update(reqRef, {
+          status: 'approved',
+          approvedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+
         tx.update(userRef, {
           pendingPurchases: purchases,
-          availableFund: Number(((Number(data.availableFund) || 0) + principal).toFixed(2)),
+          availableFund: Number(
+            ((Number(data.availableFund) || 0) + principal).toFixed(2)
+          ),
           history: [
             {
-              refId: targetOrder.returnRequestId || order.orderId,
+              refId: reqDoc.id,
               type: 'Capital Returned',
-              detail: `${targetOrder.cardName} principal credited to wallet after ${
-                targetOrder.lockInDays || 180
+              detail: `${
+                reqData.cardName || purchases[idx].cardName || 'Capital Card'
+              } principal credited after ${
+                purchases[idx].lockInDays || 180
               }-day lock-in`,
               amount: principal,
               status: 'Completed',
-              date: nowTs.toDate().toISOString(),
+              date: nowIso,
             },
             ...history,
           ].slice(0, 100),
@@ -183,10 +217,10 @@ export default function AdminPanel() {
         });
       });
 
-      setStatusMsg(`Completed capital return for ${order.cardName} (${order.orderId}).`);
+      setStatusMsg(`Capital return ${reqDoc.id} approved.`);
       await fetchUsers();
     } catch (err) {
-      setErrorMsg(err?.message || 'Failed to complete capital return.');
+      setErrorMsg(err?.message || 'Failed to approve capital return.');
     } finally {
       setBusyKey('');
     }
@@ -208,14 +242,17 @@ export default function AdminPanel() {
         if (!snap.exists()) throw new Error('User not found.');
         const data = snap.data();
 
-        const redeems = Array.isArray(data.pendingRedeems) ? [...data.pendingRedeems] : [];
+        const redeems = Array.isArray(data.pendingRedeems)
+          ? [...data.pendingRedeems]
+          : [];
         const idx = redeems.findIndex((r) => r?.requestId === reqId);
         if (idx === -1) throw new Error('Withdrawal request not found.');
         if (redeems[idx].status !== 'pending') {
           throw new Error(`Request is already ${redeems[idx].status}.`);
         }
 
-        const payoutAmount = Number(redeems[idx].amount ?? redeems[idx].grossAmount) || 0;
+        const payoutAmount =
+          Number(redeems[idx].amount ?? redeems[idx].grossAmount) || 0;
         const nowIso = new Date().toISOString();
 
         redeems[idx] = {
@@ -264,10 +301,17 @@ export default function AdminPanel() {
     setStatusMsg('');
 
     try {
-      const tickets = Array.isArray(targetUser.supportTickets) ? [...targetUser.supportTickets] : [];
+      const tickets = Array.isArray(targetUser.supportTickets)
+        ? [...targetUser.supportTickets]
+        : [];
       const updatedTickets = tickets.map((t) =>
         t?.ticketId === ticketId
-          ? { ...t, adminReply: cleanReply, status: 'resolved', repliedAt: new Date().toISOString() }
+          ? {
+              ...t,
+              adminReply: cleanReply,
+              status: 'resolved',
+              repliedAt: new Date().toISOString(),
+            }
           : t
       );
 
@@ -289,19 +333,20 @@ export default function AdminPanel() {
   };
 
   const pendingOrders = [];
-  const capitalReturnRequests = [];
+  const pendingReturnRequests = returnRequests.filter(
+    (r) => r && r.status === 'pending'
+  );
   const pendingWithdrawals = [];
   const openTickets = [];
 
   for (const u of users) {
-    const purchases = Array.isArray(u.pendingPurchases) ? u.pendingPurchases : [];
+    const purchases = Array.isArray(u.pendingPurchases)
+      ? u.pendingPurchases
+      : [];
     for (const ord of purchases) {
       if (!ord) continue;
       if (ord.status === 'pending') {
         pendingOrders.push({ user: u, order: ord });
-      }
-      if (ord.returnRequested && !ord.capitalReturned) {
-        capitalReturnRequests.push({ user: u, order: ord });
       }
     }
 
@@ -325,10 +370,13 @@ export default function AdminPanel() {
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4">
           <div>
-            <h1 className="text-xl font-black text-[#F1D77A]">VYOM Admin Console</h1>
+            <h1 className="text-xl font-black text-[#F1D77A]">
+              VYOM Admin Console
+            </h1>
             <p className="text-xs text-zinc-400">
-              Users: {users.length} • Pending Orders: {pendingOrders.length} • Capital Returns:{' '}
-              {capitalReturnRequests.length} • Pending Payouts: {pendingWithdrawals.length}
+              Users: {users.length} • Pending Orders: {pendingOrders.length} •
+              Capital Returns: {pendingReturnRequests.length} • Pending Payouts:{' '}
+              {pendingWithdrawals.length}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -374,7 +422,9 @@ export default function AdminPanel() {
                 Pending Card Orders ({pendingOrders.length})
               </h2>
               {pendingOrders.length === 0 ? (
-                <p className="text-xs text-zinc-400">No pending card orders.</p>
+                <p className="text-xs text-zinc-400">
+                  No pending card orders.
+                </p>
               ) : (
                 <div className="space-y-2.5">
                   {pendingOrders.map(({ user: u, order }) => {
@@ -391,8 +441,8 @@ export default function AdminPanel() {
                             {Number(order.amount || 0).toLocaleString('en-IN')})
                           </p>
                           <p className="text-[11px] font-mono text-zinc-400">
-                            Order: {order.orderId} • UTR: {order.bankUtr || 'N/A'} • Ref:{' '}
-                            {u.referredBy || 'None'}
+                            Order: {order.orderId} • UTR: {order.bankUtr || 'N/A'}{' '}
+                            • Ref: {u.referredBy || 'None'}
                           </p>
                         </div>
 
@@ -403,7 +453,9 @@ export default function AdminPanel() {
                             onClick={() => handleApproveOrder(u, order)}
                             className="px-3 py-1.5 rounded-lg bg-emerald-400 text-black font-extrabold text-xs disabled:opacity-50"
                           >
-                            {busyKey === approveKey ? 'Approving...' : 'Approve'}
+                            {busyKey === approveKey
+                              ? 'Approving...'
+                              : 'Approve'}
                           </button>
                           <button
                             type="button"
@@ -421,39 +473,45 @@ export default function AdminPanel() {
               )}
             </section>
 
-            {/* 2. 180-DAY MATURED CAPITAL RETURN REQUESTS */}
+            {/* 2. CAPITAL RETURN REQUESTS (return_requests collection) */}
             <section className="rounded-2xl border border-white/10 bg-[#101714] p-4 space-y-3">
               <h2 className="text-sm font-extrabold text-white">
-                Matured Capital Return Requests ({capitalReturnRequests.length})
+                Matured Capital Return Requests ({pendingReturnRequests.length})
               </h2>
-              {capitalReturnRequests.length === 0 ? (
-                <p className="text-xs text-zinc-400">No pending capital return requests.</p>
+              {pendingReturnRequests.length === 0 ? (
+                <p className="text-xs text-zinc-400">
+                  No pending capital return requests.
+                </p>
               ) : (
                 <div className="space-y-2.5">
-                  {capitalReturnRequests.map(({ user: u, order }) => {
-                    const retKey = `ret_${u.id}_${order.orderId}`;
+                  {pendingReturnRequests.map((req) => {
+                    const u = users.find((x) => x.id === req.uid);
+                    const retKey = `retreq_${req.id}`;
                     return (
                       <div
-                        key={`ret_${u.id}_${order.orderId}`}
+                        key={req.id}
                         className="rounded-xl bg-[#090E0C] border border-white/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
                       >
                         <div className="space-y-0.5 text-xs">
                           <p className="font-bold text-white">
-                            {u.fullName || u.email || u.id} — {order.cardName} Principal: ₹
-                            {Number(order.amount || 0).toLocaleString('en-IN')}
+                            {u?.fullName || u?.email || req.uid} —{' '}
+                            {req.cardName || 'Capital Card'} Principal: ₹
+                            {Number(req.amount || 0).toLocaleString('en-IN')}
                           </p>
                           <p className="text-[11px] font-mono text-zinc-400">
-                            Order: {order.orderId} • Payout UPI:{' '}
-                            {order.returnPayoutUpi || u.upiId || 'Not set'}
+                            Order: {req.orderId} • Payout UPI:{' '}
+                            {req.destinationUpi || u?.upiId || 'Not set'}
                           </p>
                         </div>
                         <button
                           type="button"
                           disabled={Boolean(busyKey)}
-                          onClick={() => handleApproveCapitalReturn(u, order)}
+                          onClick={() => handleApproveReturnRequest(req)}
                           className="px-3 py-1.5 rounded-lg bg-[#E5C158] text-black font-extrabold text-xs disabled:opacity-50"
                         >
-                          {busyKey === retKey ? 'Processing...' : 'Complete Return'}
+                          {busyKey === retKey
+                            ? 'Processing...'
+                            : 'Complete Return'}
                         </button>
                       </div>
                     );
@@ -468,7 +526,9 @@ export default function AdminPanel() {
                 Pending Payout Requests ({pendingWithdrawals.length})
               </h2>
               {pendingWithdrawals.length === 0 ? (
-                <p className="text-xs text-zinc-400">No pending payout requests.</p>
+                <p className="text-xs text-zinc-400">
+                  No pending payout requests.
+                </p>
               ) : (
                 <div className="space-y-2.5">
                   {pendingWithdrawals.map(({ user: u, req }) => {
@@ -481,10 +541,13 @@ export default function AdminPanel() {
                         <div className="space-y-0.5 text-xs">
                           <p className="font-bold text-white">
                             {u.fullName || u.email || u.id} — ₹
-                            {Number(req.amount || req.grossAmount || 0).toFixed(2)}
+                            {Number(
+                              req.amount || req.grossAmount || 0
+                            ).toFixed(2)}
                           </p>
                           <p className="text-[11px] font-mono text-zinc-400">
-                            ID: {req.requestId} • {String(req.method || 'upi').toUpperCase()}:{' '}
+                            ID: {req.requestId} •{' '}
+                            {String(req.method || 'upi').toUpperCase()}:{' '}
                             {req.destination}
                           </p>
                         </div>
@@ -509,7 +572,9 @@ export default function AdminPanel() {
                 Open Support Tickets ({openTickets.length})
               </h2>
               {openTickets.length === 0 ? (
-                <p className="text-xs text-zinc-400">No open support tickets.</p>
+                <p className="text-xs text-zinc-400">
+                  No open support tickets.
+                </p>
               ) : (
                 <div className="space-y-2.5">
                   {openTickets.map(({ user: u, ticket }) => (
