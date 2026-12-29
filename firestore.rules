@@ -1,100 +1,120 @@
 rules_version = '2';
-
-// ─────────────────────────────────────────────────────────────────────────
-// VYOM NETWORK — Firestore Security Rules
-// Closed-loop educational fintech simulator (see project_rules.md).
-// ─────────────────────────────────────────────────────────────────────────
-
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
-    }
-
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
     function isAdmin() {
-      return isSignedIn() && request.auth.token.email == 'admin@vyom.network';
+      return isSignedIn() && (
+        request.auth.token.email == 'admin@vyom.network' ||
+        request.auth.token.email == 'hasanibrahimtraders+admin@gmail.com'
+      );
     }
 
-    // Money / identity fields the client console must never be able to edit.
     function onlySafeFieldsChanged() {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-        'email',
-        'role',
-        'activeCards',
-        'availableFund',
-        'bonusUnlocked',
-        'lockedBonus',
-        'referralCode',
-        'referredBy',
-        'referralEarnings',
-        'referralCount',
-        'secondaryCount',
-        'referralRewarded',
-        'cardActivatedAt',
-        'customDeposits',
-        'joinDate'
+        'email','role','activeCards','availableFund','bonusUnlocked','lockedBonus',
+        'referralCode','referredBy','referredByUid','referralEarnings','referralCount',
+        'secondaryCount','referralRewarded','cardActivatedAt','customDeposits',
+        'joinDate','creditedReferralOrders'
       ]);
     }
 
-    // redeemedGross can only go up (anti double-spend) and must match any new redeem request.
     function redeemedGrossValid() {
       let prevRedeemed = resource.data.get('redeemedGross', 0);
       let nextRedeemed = request.resource.data.get('redeemedGross', 0);
-      let prevRedeems = resource.data.get('pendingRedeems', []);
-      let nextRedeems = request.resource.data.get('pendingRedeems', []);
-
-      return nextRedeemed is number
-        && nextRedeemed >= prevRedeemed
-        && (nextRedeems.size() == prevRedeems.size()
-            ? nextRedeemed == prevRedeemed
-            : nextRedeemed >= prevRedeemed + 500);
+      return nextRedeemed is number && nextRedeemed == prevRedeemed;
     }
 
-    // Passbook entries can only be prepended or appended without altering existing logs.
-    function historyUnchangedOrAppended() {
-      let prev = resource.data.get('history', []);
-      let next = request.resource.data.get('history', []);
-      return next.size() == prev.size()
-        ? next == prev
-        : next.size() == prev.size() + 1
-          && (prev.size() == 0 || next[1] == prev[0] || next[0] == prev[0]);
+    function validPurchase(entry) {
+      return entry is map
+        && entry.get('status', '') == 'pending'
+        && entry.get('amount', 0) is number
+        && entry.amount >= 100
+        && entry.get('orderId', '') is string
+        && entry.get('cardId', '') is string
+        && entry.get('bankUtr', '') is string
+        && entry.get('requestedAt', '') is string
+        && entry.get('disclosureAccepted', false) == true;
     }
 
-    // A queue may either be left untouched, or grow by one PREPENDED "pending" entry.
     function purchasesUnchangedOrAppended() {
       let prev = resource.data.get('pendingPurchases', []);
       let next = request.resource.data.get('pendingPurchases', []);
-      return next.size() == prev.size()
+      let added = next.size() - prev.size();
+      return added == 0
         ? next == prev
-        : next.size() == prev.size() + 1
-          && next[0].status == 'pending'
-          && next[0].amount is number
-          && next[0].amount >= 100
-          && next[0].type in ['card_purchase', 'custom_deposit']
-          && (prev.size() == 0 || next[1] == prev[0]);
+        : added > 0 && added <= 10
+          && validPurchase(next[prev.size()])
+          && (added < 2 || validPurchase(next[prev.size() + 1]))
+          && (added < 3 || validPurchase(next[prev.size() + 2]))
+          && (added < 4 || validPurchase(next[prev.size() + 3]))
+          && (added < 5 || validPurchase(next[prev.size() + 4]))
+          && (added < 6 || validPurchase(next[prev.size() + 5]))
+          && (added < 7 || validPurchase(next[prev.size() + 6]))
+          && (added < 8 || validPurchase(next[prev.size() + 7]))
+          && (added < 9 || validPurchase(next[prev.size() + 8]))
+          && (added < 10 || validPurchase(next[prev.size() + 9]));
+    }
+
+    function validHistoryEntry(entry) {
+      return entry is map
+        && entry.get('refId', '') is string
+        && entry.get('date', '') is string
+        && entry.get('amount', 0) is number
+        && (
+          (entry.get('type', '') == 'Card Order Submitted'
+            && entry.get('status', '') == 'Pending'
+            && entry.get('amount', 0) >= 100)
+          || (entry.get('type', '') == 'Withdrawal Requested'
+            && entry.get('status', '') == 'Pending'
+            && entry.get('amount', 0) <= -100)
+          || (entry.get('type', '') == 'Capital Return Requested'
+            && entry.get('status', '') == 'Pending Admin'
+            && entry.get('amount', 0) >= 100)
+          || (entry.get('type', '') == 'Support Ticket Created'
+            && entry.get('status', '') == 'Open'
+            && entry.get('amount', 0) == 0)
+        );
+    }
+
+    function historyUnchangedOrAppended() {
+      let prev = resource.data.get('history', []);
+      let next = request.resource.data.get('history', []);
+      let added = next.size() - prev.size();
+      return added == 0
+        ? next == prev
+        : added > 0 && added <= 10
+          && next.toSet().hasAll(prev.toSet())
+          && (prev.size() == 0 || next[added] == prev[0])
+          && validHistoryEntry(next[0])
+          && (added < 2 || validHistoryEntry(next[1]))
+          && (added < 3 || validHistoryEntry(next[2]))
+          && (added < 4 || validHistoryEntry(next[3]))
+          && (added < 5 || validHistoryEntry(next[4]))
+          && (added < 6 || validHistoryEntry(next[5]))
+          && (added < 7 || validHistoryEntry(next[6]))
+          && (added < 8 || validHistoryEntry(next[7]))
+          && (added < 9 || validHistoryEntry(next[8]))
+          && (added < 10 || validHistoryEntry(next[9]));
     }
 
     function redeemsUnchangedOrAppended() {
       let prev = resource.data.get('pendingRedeems', []);
       let next = request.resource.data.get('pendingRedeems', []);
-      let reqAmt = next.size() > 0 ? next[0].get('grossAmount', next[0].get('amount', 0)) : 0;
+      let reqAmt = next.size() > 0
+        ? next[0].get('grossAmount', next[0].get('amount', 0))
+        : 0;
       return next.size() == prev.size()
         ? next == prev
         : next.size() == prev.size() + 1
           && next[0].status == 'pending'
-          && reqAmt is number
-          && reqAmt >= 500
+          && reqAmt is number && reqAmt >= 100
           && (prev.size() == 0 || next[1] == prev[0]);
     }
 
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-
       allow create: if isOwner(userId)
         && request.resource.data.get('role', 'user')
              == (request.auth.token.email == 'admin@vyom.network' ? 'admin' : 'user')
@@ -104,16 +124,39 @@ service cloud.firestore {
         && request.resource.data.get('customDeposits', []) == []
         && request.resource.data.availableFund == 0
         && request.resource.data.bonusUnlocked == false;
-
-      allow update: if isAdmin()
-        || (isOwner(userId)
-            && onlySafeFieldsChanged()
-            && redeemedGrossValid()
-            && historyUnchangedOrAppended()
-            && purchasesUnchangedOrAppended()
-            && redeemsUnchangedOrAppended());
-
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && onlySafeFieldsChanged()
+        && redeemedGrossValid()
+        && historyUnchangedOrAppended()
+        && purchasesUnchangedOrAppended()
+        && redeemsUnchangedOrAppended()
+      );
       allow delete: if false;
+    }
+
+    match /used_utrs/{utrId} {
+      allow create: if isOwner(request.resource.data.uid)
+        && request.resource.data.utr == utrId
+        && !exists(/databases/$(database)/documents/used_utrs/$(utrId))
+        && request.resource.data.orderIds is list
+        && request.resource.data.orderIds.size() >= 1
+        && request.resource.data.orderIds.size() <= 10
+        && request.resource.data.createdAt is timestamp;
+      allow get: if isAdmin()
+        || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow list: if false;
+      allow update, delete: if false;
+    }
+
+    match /return_requests/{requestId} {
+      allow read: if isSignedIn() && (isOwner(resource.data.uid) || isAdmin());
+      allow create: if isSignedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0;
+      allow update, delete: if isAdmin();
     }
 
     match /{document=**} {
